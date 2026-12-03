@@ -5,7 +5,7 @@
 
 status: draft
 created: 2026-10-05
-updated: 2026-10-14
+updated: 2026-10-27
 
 ---
 
@@ -23,15 +23,15 @@ does not write this ADR.
 
 ## §C Constraints
 
-| constraint   | value                                                                                                                                                                                                                                                                                                                   |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| stack        | Hono API, Drizzle+Postgres (RLS), BullMQ worker, Zitadel (shared project, new org per sandbox), Refine/shadcn admin-ui                                                                                                                                                                                                  |
-| auth         | `platform_admin` = Zitadel role claim, same OIDC mechanism as `admin`/`agent`/`user`, but NOT tenant-scoped — dedicated `/platform-admin` login route, required MFA                                                                                                                                                     |
-| tenancy      | each sandbox = 1 real `tenants` row + 1 real Zitadel org, same isolation guarantees (RLS + explicit `tenant_id`) as any customer tenant                                                                                                                                                                                 |
-| out of scope | self-serve signup; in-app cross-tenant data/log viewer; auto-deletion of expired data; randomized org _shapes_ (names only); conversion-to-paid automation; support impersonation capability; multiple concurrent platform admins or delegated/scoped platform-admin permissions — single trusted operator model for v1 |
-| perf         | provisioning (~21+ Zitadel calls) shows live progress, not a single long-held request — built as a trackable/resumable job, polled by the UI                                                                                                                                                                            |
-| abuse/quota  | a single `platform_admin` can create at most N concurrently-active (non-deleted) sandboxes; N is a config value, not hardcoded                                                                                                                                                                                          |
-| UI scope     | the prospect-facing side has no sandbox-aware UI of its own — they use the normal tenant admin-ui/login exactly like any customer; "sandbox" is an internal-only concept, invisible to the prospect                                                                                                                     |
+| constraint   | value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| stack        | Hono API, Drizzle+Postgres (RLS), BullMQ worker, Zitadel (shared project, new org per sandbox), Refine/shadcn admin-ui                                                                                                                                                                                                                                                                                                                                                                     |
+| auth         | `platform_admin` = Zitadel role claim, same OIDC mechanism as `admin`/`agent`/`user`, but NOT tenant-scoped — dedicated `/platform-admin` login route, required MFA                                                                                                                                                                                                                                                                                                                        |
+| tenancy      | each sandbox = 1 real `tenants` row + 1 real Zitadel org, same isolation guarantees (RLS + explicit `tenant_id`) as any customer tenant                                                                                                                                                                                                                                                                                                                                                    |
+| out of scope | self-serve signup; in-app cross-tenant data/log viewer; auto-deletion of expired data; randomized org _shapes_ (names only); conversion-to-paid automation; support impersonation capability; multiple concurrent platform admins or delegated/scoped platform-admin permissions — single trusted operator model for v1                                                                                                                                                                    |
+| perf         | provisioning (~21+ Zitadel calls) shows live progress, not a single long-held request — built as a trackable/resumable job, polled by the UI                                                                                                                                                                                                                                                                                                                                               |
+| abuse/quota  | a single `platform_admin` can create at most N concurrently-active (non-deleted) sandboxes; N is a config value, not hardcoded                                                                                                                                                                                                                                                                                                                                                             |
+| UI scope     | the prospect-facing side has no sandbox-aware UI of its own — they use the normal tenant admin-ui/login exactly like any customer; "sandbox" is an internal-only concept, invisible to the prospect. **Amended 2026-10-23 (R12):** the one sandbox-driven UI element is the header brand (org logo + name), and it never says or implies "sandbox". **Amended 2026-10-26 (R13):** the login page shows the same brand, but only for a visitor who arrives on that sandbox's own login link |
 
 ## §I Interfaces
 
@@ -43,6 +43,10 @@ GET    /platform-admin/sandboxes/:tenantId        -> read metadata (no business 
 GET    /platform-admin/sandboxes/:jobId/handover -> per-account username, email, role + password, for handoff
 POST   /platform-admin/sandboxes/:tenantId/reset  -> wipes+reseeds module data, cancels queued jobs (200 on success, 504 RESET_TIMEOUT, 500 RESET_FAILED)
 DELETE /platform-admin/sandboxes/:tenantId        -> purges OpenWind data + deletes Zitadel org/accts (200 on success, 504 DELETE_TIMEOUT, 500 DELETE_FAILED)
+
+PATCH  /platform-admin/sandboxes/:tenantId/branding -> { name?, logo? } sets display name / logo; logo: null clears it (R12; 200 {data: view}, 400 invalid input, 404)
+GET    /public/org-branding/:key                  -> UNAUTHENTICATED: { data: { name, logo } } for an active sandbox, one identical 404 for every miss (R13)
+GET    /me/org                                    -> tenant-scoped (any role): { data: { name, logo } | null } -- null for non-sandbox tenants (R12; exact path settled at T27)
 
 POST   /platform-admin/mfa/request               -> sends a one-time verification code (R1)
 POST   /platform-admin/mfa/verify                -> verifies the code, returns this sign-in's MFA session token
@@ -64,6 +68,12 @@ Key entities:
 - `tenants.is_sandbox: boolean`
 - `tenants.trial_ends_at: timestamp | null`
 - `tenants.created_by_platform_admin: text` (actor id)
+- `tenants.login_key: text | null` (R13) -- 16 lowercase hex characters, unique, random, set when a
+  sandbox is created (backfilled for older ones), `NULL` for every real tenant, never changed after
+  that; the sandbox's login link is `/login?org=<login_key>`. `PlatformAdminSandboxView.loginKey`
+  carries it; `platform_admin_role` gets `SELECT (login_key)` and no UPDATE.
+- `tenants.logo: text | null` (R12) -- a `data:image/{png,jpeg,webp};base64,` URL, never SVG; added to
+  `PlatformAdminSandboxView` (deliberate widening, R2 still holds: it is tenant metadata, not business data)
 - A per-platform-admin active-sandbox counter, backing the quota constraint (R11)
 - A per-action record (create/delete/reset only — R9) — **done** (Phase 3, T16): dedicated
   `platform_admin_audit_log` table, per ADR-022 Decision 7
@@ -132,6 +142,24 @@ accounts nobody logs into added friction with no benefit.
 ✓ The org-directory sync (existing feature, unchanged) seeds the chart from this data; the seeded
 admin account has no manager and therefore attaches directly under the synthetic root — the top
 real position in the chart — using existing org-directory logic with no modification.
+✓ **(added 2026-10-21)** The org template is the default department/reporting structure for every
+sandbox: three managers (the admin plus two members; Engineering, Sales, Support), two team leads
+under each manager, and the remaining members as employees under the leads, each in their
+manager's department. Provisioning writes each account's `department`, `title` and `manager_id`
+to Zitadel user metadata (after all accounts exist, so manager ids resolve) before the
+`syncing_directory` step, so the chart is three levels deep from the first sync. A metadata write
+that fails is logged, not fatal; that account sits under the root.
+✓ **(added 2026-10-21)** Sandboxes created before that can be back-filled: the dashboard's
+per-sandbox actions menu has "Seed org chart" (`POST /platform-admin/sandboxes/:tenantId/seed-org-tree`,
+fresh MFA required, 404 for a non-sandbox). It orders the org's accounts by name, applies the same
+structure (one shared `sandboxOrgPlacement` function, so new and back-filled sandboxes match),
+overwrites each account's `department`/`title`/`manager_id` metadata, and runs the org-directory
+sync. Safe to repeat while the org's accounts are unchanged; it overwrites those three keys for
+every account in the org. A top-level manager's `manager_id` is removed (explicit null deletes the
+key; 2026-10-28), so a re-run after accounts were added or removed no longer leaves a stale manager
+behind that chains the whole org under one person. Known limit: the action is logged but not yet recorded in the platform-admin audit
+log -- that log's action list is a DB CHECK constraint, so a new action needs a migration
+(follow-up, tracked in the PR).
 ✓ **(added 2026-10-13)** Every handed-over account can sign in: the OpenWind project is granted to
 the sandbox org (roles `admin`, `agent`, `user`), the one seeded admin is authorized as `admin`
 and every other seeded account as `user`. Without this Zitadel refuses sign-in with APP-asb43 ("at
@@ -172,6 +200,11 @@ wait-screen polls this job rather than holding one HTTP connection open for the 
 ✓ On provisioning completion, the platform admin can view/export the seeded accounts with each
 account's own password (revised 2026-10-14; was one shared default password), for handing off
 to the prospect — this is the actual handover artifact, not just a "done" status (`GET /platform-admin/sandboxes/:jobId/handover`).
+
+Operational note (review finding, PR #913): sandbox provisioning sets bare short usernames (the
+email's local part), which Zitadel only accepts while `userLoginMustBeDomain = false` (the
+default). It is an instance-level setting, so a deployment that enables it makes provisioning fail
+with a username validation error. See the troubleshooting entry in [local-setup](../local-setup.md).
 
 Operational note (review finding, PR #805): the handover artifact (usernames + per-account passwords)
 lives in Redis with a 7-day TTL, not a durable DB column — see migration 0137's comment. If a
@@ -265,6 +298,92 @@ R11: A single platform admin cannot create unbounded sandboxes.
 exceeding it returns a clear error, not a silent failure or partial provisioning attempt.
 ✓ The cap is a config value (`PLATFORM_ADMIN_MAX_ACTIVE_SANDBOXES`), not hardcoded in route logic.
 
+R12 **(added 2026-10-23; owner request)**: A sandbox shows its own name and logo in the header of its
+users' app, and the platform admin can edit both.
+✓ Platform admin can set a sandbox's display name (1–100 chars after trimming) and its logo, or
+clear the logo. The name is the existing `tenants.name`; the Zitadel org name and the tenant slug
+are not changed.
+✓ A logo is PNG, JPEG or WebP, at most 100 KB decoded, supplied as a data URL. The server checks
+the declared type against the file's own leading bytes and rejects anything else (SVG included)
+with `400`, the platform-admin routes' invalid-input status; the client checks the same limits first so the admin sees the reason before upload.
+✓ Sandboxes only, enforced in the database: `platform_admin_role` gets EXECUTE on one function
+(a new migration) that updates only active `is_sandbox` rows, never an UPDATE grant on
+`tenants` (R6a's pattern). A non-sandbox, unknown or being-deleted tenant id returns 404 and
+changes nothing. `platform_admin_role` also gets `SELECT (logo)`, nothing wider.
+✓ Each change is recorded in `platform_admin_audit_log` as `sandbox.branding_changed` (R9), in the
+same transaction as the change. The row holds no name or logo content. Needs the sign-in's verified
+MFA flag, not a fresh code (same tier as trial changes).
+✓ Any user of that sandbox (admin, agent, user) sees, left of the page title beside the hamburger,
+the org logo, or when none is set a tile with the initials of the org name (same rule as
+`initials()` for people), followed by the org name, in place of the OpenWind icon and wordmark. A
+change shows within five minutes: `GET /me/org` is cached privately for 300 s (`Cache-Control: private, max-age=300`). No push.
+✓ Non-sandbox tenants, the login page and the platform-admin dashboard keep the OpenWind brand. The
+tenant endpoint returns nothing for a non-sandbox tenant, and never an `isSandbox` flag, so the
+prospect UI can't tell it is a sandbox.
+✓ While the brand is loading nothing wrong flashes: a sandbox user never sees "OpenWind" and then
+the org name. If the lookup fails, the header falls back to the OpenWind brand and the app stays
+usable. A broken logo image falls back to the initials tile.
+✓ Reset (R7) keeps the name and logo; delete (R8) leaves none behind, the purge clears the logo on
+the tombstone row.
+
+R13 **(added 2026-10-26; owner request; keyed on a random login key 2026-10-27; blank fallback
+2026-10-28)**: A sandbox's own login link shows its name and logo on the login page; every other way
+of reaching the login page shows no brand at all, neither an org nor OpenWind.
+✓ `/login?org=<key>`, where `<key>` is the sandbox's login key, for an active sandbox shows that
+sandbox's logo (or, with none set, the initials tile of its name) and its name at the top left of the
+login page, shows its name in the card's breadcrumb ("<name> / Sign in"), and sets the browser tab
+title to its name. Nothing else on the page changes, and sign-in works exactly as before.
+✓ Without a valid match the login page carries no brand: no logo or icon and no name at the top left,
+the card's breadcrumb reads just "Sign in", and the browser tab title is "Sign in". That covers plain
+`/login` (which makes no lookup) and every miss: a missing, malformed or unknown key, a real
+(non-sandbox) tenant, a suspended or deleted sandbox, a slow or failed lookup, and a rate-limited one.
+The visitor cannot tell the cases apart, and the page never shows "OpenWind" or any other name there.
+The app learns the org after sign-in from `GET /me/org` (R12). The one thing this browser remembers
+is the login key of the last sandbox link that matched (2026-10-28, owner request), and only so that
+signing out, an idle logout or an expired session lands the person back on their own organisation's
+link: a plain `/login` visit then goes on to `/login?org=<key>`. The key is stored in the browser only
+(nothing server-side), is checked against the same 16-hex format on every read, and a mistyped or
+unknown link is never remembered.
+✓ While a lookup runs the page shows no brand either (it never flashes a name before the answer), and
+the sign-in button never waits on it. A hit then fills in the brand, breadcrumb and tab title.
+✓ The login key is a random value, not derived from the org's name or anything else a visitor could
+guess: 16 lowercase hex characters (64 bits, 60 of them random), generated when the sandbox is created
+and stored on the tenant row with a unique index and a database CHECK on its format. Existing sandboxes
+get one in the same migration. It never changes, so a handed-over link stays valid through renames and
+logo edits (R12). Real tenants have none.
+✓ The lookup is unauthenticated and returns exactly `{ name, logo }` for an `active` `is_sandbox`
+tenant whose login key matches. It never returns `isSandbox`, a tenant id, a status, the key or any
+other column. Every miss, including a key that fails validation, is the same `404` with the same body,
+and a malformed key is refused before the database is read.
+✓ Its own per-IP limit, in a bucket separate from the `/auth` class (10 per minute, shared with
+sign-in), so a flood of lookups can neither lock a visitor out of signing in nor be hidden inside that
+bucket. The limit is a config value (`RATE_LIMIT_PUBLIC_BRANDING_PER_MIN`, default 30), not hardcoded.
+A Redis outage lets the request through, as ADR-013's limiter already does.
+✓ A hit is cacheable for 60 s (`Cache-Control: public, max-age=60`); a miss is never cached
+(`no-store`), so a sandbox created a moment ago works at once. A name or logo edit (R12) shows on the
+login link within that minute.
+✓ The platform admin gets the link. `loginKey` is on the sandbox view (R2: tenant metadata, not
+business data) and `platform_admin_role` gains `SELECT (login_key)` and nothing wider; the earlier
+`SELECT (slug)` grant (migration 0161) is revoked, since nothing reads the slug any more. The
+dashboard row menu and the detail panel offer a copyable `<origin>/login?org=<login_key>`, and the
+handover CSV, the clipboard text and the creation reveal include the same link.
+✓ Accepted risks (security review, 2026-10-26, low): the per-IP key trusts `X-Real-IP` and
+`X-Forwarded-For` only when `TRUST_PROXY` says to, as the global limiter already does, and falls back
+to one shared `unknown` bucket when the peer address is unavailable; a flood then turns the brand off
+for everyone, never sign-in. A link that leaks cannot yet be revoked: regenerating a sandbox's key is
+a follow-up. The earlier readable-slug risk (guessing `<name>-<4 digits>`) is gone with the key.
+The key sits in the visitor's address bar, history and bookmarks, and is sent to the page's own server
+only; the login page sets no explicit `Referrer-Policy`, so the browser default
+(`strict-origin-when-cross-origin`) keeps the query string off cross-origin requests, and a
+`same-origin` policy at the proxy is optional hardening. A purged sandbox's tombstone row keeps its
+key: the lookup answers only `active` sandboxes, the key holds no personal data, and clearing it
+would need a further grant for the purge role. A sandbox name with control or bidirectional
+characters would show in the tab title and breadcrumb; only a platform admin can set it, and
+stripping them at write time is a follow-up.
+✓ Out of scope: branding Zitadel's own hosted sign-in screen (the visitor still sees Zitadel's after
+pressing sign-in; per-org Zitadel branding is a separate follow-up), a vanity domain or subdomain,
+branding any page other than `/login`, and regenerating or revoking a login key.
+
 ## §V Invariants
 
 - A `platform_admin`-authenticated request never resolves to, or is scoped by, any single tenant's
@@ -298,6 +417,16 @@ exceeding it returns a clear error, not a silent failure or partial provisioning
   account also has a tenant role — platform_admin is a separate identity (R1). (B3)
 - Every module that constructs a BullMQ `Worker` is imported by the worker entry point —
   enforced by `apps/worker/src/worker-entry-wiring.test.ts`. (B4)
+- A sandbox logo is only ever a raster data URL, rendered through an `<img>` and never as markup;
+  SVG is rejected at the database CHECK as well as the route. The tenant `GET /me/org` filters on
+  the caller's own `tenant_id` explicitly -- `tenants` has no RLS, so there is no second layer to
+  lean on. (R12)
+- The unauthenticated brand lookup never lets a caller tell an unknown key from a real tenant, a
+  non-active sandbox or a malformed key (one `404`, one body), never returns more than `name` and
+  `logo`, validates the key before the database is read, and is rate limited in a bucket of its own.
+  The login key is random and unrelated to any name, never changes, and is never returned by any
+  tenant-facing route. The login page draws the logo only through an `<img>`, and shows no brand text (no org name, no
+  product name) unless a lookup matched. (R13)
 
 ## §T Tasks
 
@@ -346,6 +475,75 @@ ADR-022-sandboxing.md's review history).
 
 phase gate: all unit + integration tests pass before advancing to next phase; isolation tests
 required in every phase touching tenant-scoped data or new routes.
+
+### Phase 4 — Sandbox branding (R12) — ✅ implemented (branch `feat/sandbox-branding`, PR pending)
+
+| id  | task                                                                                                                                                                                                                                                                                                                     | depends  |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
+| T24 | Migration (next free number, 0155 at time of writing (0154 is claimed by #1063); renumber if upstream took it): `tenants.logo` + CHECK (raster data-URL prefix, length cap); `platform_admin_set_sandbox_branding` SECURITY DEFINER function; `GRANT SELECT (logo)`; widen audit action CHECK; down migration — **done** | —        |
+| T25 | `@platform/db`: `setSandboxBranding` (audit row + role switch in one transaction, like `runSandboxTrialFunction`), `sandbox.branding_changed` action, `logo` on `PlatformAdminSandboxView`/row; unit tests — **done**                                                                                                    | T24      |
+| T26 | `PATCH /platform-admin/sandboxes/:tenantId/branding`: Zod, name trim/length, logo type + magic-byte + size check, 400/404; register in the platform-admin router; tests — **done**                                                                                                                                       | T25      |
+| T27 | Tenant `GET /me/org` (explicit `WHERE id = tenantId`, sandbox-only, no `isSandbox` in the response) + tests — **done**                                                                                                                                                                                                   | T24      |
+| T28 | Tenant purge clears `logo` on the tombstone row (check the purge role's grant on `tenants`); worker test — **done**                                                                                                                                                                                                      | T24      |
+| T29 | admin-ui platform-admin: "Edit branding" row action + dialog (name, logo pick with preview and initials fallback, remove logo, client-side limits) + activity-timeline label for the new action; tests — **done**                                                                                                        | T26      |
+| T30 | admin-ui header: org-brand hook + `layout.tsx` brand block (logo or initials tile + name, no-flash loading, error and broken-image fallbacks, mobile keeps icon only like `.logo-text`); tests in `layout.test.tsx` — **done**                                                                                           | T27      |
+| T31 | Isolation tests: function refuses a non-sandbox and a deleting tenant; `platform_admin_role` has no direct UPDATE on `tenants`; `/me/org` never returns another tenant's brand; reset keeps branding — **done**                                                                                                          | T26, T27 |
+| T32 | `/security-review` (new route, new tenant-readable surface, user-supplied image stored and re-served), then docs: week-log, tracker row — **done**                                                                                                                                                                       | T31      |
+
+Decided for v1 (open to revisit): (a) **logo at creation** — v1 sets the name when creating and the logo only
+via Edit afterwards, rather than threading image bytes through the provisioning job; (b) **Zitadel
+org name** is left as the creation name, so it can drift from the display name; (c) data-URL storage
+in the `tenants` row (read on every header load) instead of `@platform/files`, accepted for a 100 KB
+cap and revisited if branding is ever extended to real tenants.
+
+From the R12 reviews, all low: (d) _resolved in review:_ `GET /me/org` carries `Cache-Control: private, max-age=300`, so a
+logo of up to ~140 KB is not re-sent on every page load; (e) the platform-admin list returns each row's logo (up to 100 rows by default),
+so a `hasLogo` flag on the list and the image only on the detail view would shrink it; (f) a CSP, if
+one is ever added to the frontend, must allow `img-src data:` or logos stop rendering; (g) _resolved in review:_ #1063 merged, and migration 0155 is
+journaled at idx 155, after 0154 (`migration-journal.test.ts` guards the order).
+
+### Phase 5 — Login-page branding (R13) — ✅ implemented (the slug in its link is replaced by Phase 6's login key) (branch `feat/login-org-branding`, PR opens after #1077 merges)
+
+Dependency: needs `tenants.logo` and the name edit from Phase 4 (PR #1077). Built on a local branch
+off `feat/sandbox-branding`; the PR is opened only after #1077 merges, replaying these commits with
+`git rebase --onto upstream/main <#1077 tip>`.
+
+| id  | task                                                                                                                                                                                                                                                         | depends  |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
+| T33 | Migration (next free number after 0155): `GRANT SELECT (slug) ON tenants TO platform_admin_role`; down migration — **done**                                                                                                                                  | —        |
+| T34 | `@platform/db` + platform-admin routes: `slug` on `PlatformAdminSandboxView`/row and every select that feeds it (list, detail, branding); unit tests; update the pinned field list in the list isolation test — **done**                                     | T33      |
+| T35 | `GET /public/org-branding/:slug`: Zod slug schema, explicit `status = 'active' AND is_sandbox` filter, identical 404, cache headers, own per-IP limiter + `RATE_LIMIT_PUBLIC_BRANDING_PER_MIN` in `@platform/config`; tests — **done**                       | T33      |
+| T36 | Handover response carries the sandbox's slug (read as `platform_admin_role`); route test — **done**                                                                                                                                                          | T34      |
+| T37 | admin-ui login page: read `?org=`, look up, show logo/initials + name, hidden-while-loading, generic fallback on every miss, no lookup without `org`; tests — **done**                                                                                       | T35      |
+| T38 | admin-ui platform-admin: copyable login link in the row menu and detail panel; link in the handover CSV, clipboard text and creation reveal (CSV escaping kept); tests — **done**                                                                            | T34, T36 |
+| T39 | Isolation tests: identical 404 for unknown, malformed, non-sandbox, suspended and deleted; response keys are exactly `name` and `logo`; `platform_admin_role` reads `slug` but still not `config`/`plan`; limiter bucket is separate from `/auth` — **done** | T35, T34 |
+| T40 | `/security-review` (new unauthenticated route that reads tenant data), then docs: week-log, tracker row — **done**                                                                                                                                           | T39      |
+
+### Phase 6 — Login key instead of the slug (R13, revised 2026-10-27) — ✅ implemented (branch `feat/login-org-branding`, PR opens after #1077 merges)
+
+Replaces the readable slug in `/login?org=` with a random login key, and brands the login card's
+breadcrumb and the browser tab title. Same branch and PR as Phase 5 (`feat/login-org-branding`).
+
+| id  | task                                                                                                                                                                                                                                                                          | depends  |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| T41 | Migration (next free number after 0156): `tenants.login_key` text, unique index, CHECK `^[0-9a-f]{16}$`, backfill every existing sandbox from `gen_random_uuid()`, `GRANT SELECT (login_key)` and `REVOKE SELECT (slug)` for `platform_admin_role`; down migration — **done** | —        |
+| T42 | Sandbox provisioning worker generates the key when it creates the tenant row; worker test — **done**                                                                                                                                                                          | T41      |
+| T43 | `@platform/db` + platform-admin routes: `loginKey` replaces `slug` on the view, row and every select that feeds it; handover response carries `loginKey`; unit tests; pinned field list in the list isolation test — **done**                                                 | T41      |
+| T44 | `GET /public/org-branding/:key`: key schema, lookup by `login_key` with the explicit `status`/`is_sandbox` filter, same 404s and headers; unit and isolation tests updated — **done**                                                                                         | T41      |
+| T45 | admin-ui platform-admin: `loginLink(loginKey)`, row menu, detail panel, creation reveal, CSV and clipboard; tests — **done**                                                                                                                                                  | T43      |
+| T46 | admin-ui login page: validate `?org=` as a key, brand the card breadcrumb and the tab title (held while loading, restored on leaving); tests — **done**                                                                                                                       | T44      |
+| T47 | Isolation tests: key unique and format CHECK, real tenants have none, backfill covers every sandbox, `platform_admin_role` reads `login_key` and no longer `slug`, no UPDATE on it — **done**                                                                                 | T41, T44 |
+| T48 | `/security-review`, then docs: week-log, tracker, this spec — **done**                                                                                                                                                                                                        | T47      |
+
+### Phase 7 — Blank login page without a match (R13, revised 2026-10-28) — ✅ implemented (branch `feat/login-org-branding`, PR opens after #1077 merges)
+
+Same branch and PR as Phases 5 and 6 (`feat/login-org-branding`).
+
+| id  | task                                                                                                                                                                                                                                                                                                                                                              | depends |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| T49 | admin-ui login page: render no top-left brand unless a lookup matched (no OpenWind icon or wordmark on plain `/login`, on a miss or while loading); breadcrumb reads "Sign in" without a match and "<name> / Sign in" with one; tab title "Sign in" without a match, the name with one, restored on leaving; drop the now-unused `login.brandName` use — **done** | —       |
+| T50 | Login page and hook tests: no brand on plain `/login`, on every miss kind and while loading; brand, breadcrumb and title on a hit; no "OpenWind" text anywhere in the page's brand areas — **done**                                                                                                                                                               | T49     |
+| T51 | Docs: week-log, tracker, this spec; `/review` of the diff (UI-only, no new route, table or grant, so no new security review) — **done**                                                                                                                                                                                                                           | T50     |
 
 ## §O Operations — OTP delivery failure and break-glass (#801)
 

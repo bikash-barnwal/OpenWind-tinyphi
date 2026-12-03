@@ -5,6 +5,7 @@ export {
   scheduleTickTotal,
   scheduleExecutionTotal,
   scheduleCatchUpTotal,
+  scheduleFiresThinnedTotal,
   scheduleTickDurationMs,
   scheduleExecutionDurationMs,
   oncallResolutionsTotal,
@@ -13,6 +14,8 @@ export {
   notificationDispatchDurationSeconds,
   notificationPolicyMatchTotal,
   mentionRecordFailureTotal,
+  supersetErasureTotal,
+  supersetErasureSelfcheckTotal,
   retentionDeletedRowsTotal,
   getSerializedMetrics,
 } from "./metrics.js";

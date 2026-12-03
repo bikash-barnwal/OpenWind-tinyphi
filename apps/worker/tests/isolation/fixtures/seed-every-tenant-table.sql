@@ -59,9 +59,14 @@ BEGIN
   INSERT INTO ticket_labels (tenant_id, ticket_instance_id, label_id, assigned_by) VALUES (t, inst, lbl, u);
 
   INSERT INTO teams (tenant_id, name, created_by) VALUES (t, 'team', u) RETURNING id INTO team;
+  INSERT INTO team_members (tenant_id, team_id, user_id, position) VALUES (t, team, u, 0);
   INSERT INTO services (tenant_id, name, created_by) VALUES (t, 'svc', u);
   INSERT INTO on_call_schedules (tenant_id, team_id, label, starts_at, ends_at, primary_user_id, backup_user_id, escalation_manager_user_id, created_by)
     VALUES (t, team, 'week', now(), now() + interval '7 days', u, u, u, u);
+  INSERT INTO on_call_rotations (tenant_id, team_id, cycle_days, next_starts_at, last_primary_user_id, last_backup_user_id, escalation_manager_user_id, created_by)
+    VALUES (t, team, 7, now() + interval '7 days', u, u, u, u);
+  INSERT INTO on_call_schedule_notices (tenant_id, schedule_id, user_id, role)
+    SELECT t, id, u, 'primary' FROM on_call_schedules WHERE tenant_id = t LIMIT 1;
   INSERT INTO notification_policies (tenant_id, severity, channels, created_by) VALUES (t, 'high', ARRAY['email'], u);
 
   INSERT INTO schedule_rules (tenant_id, name, cron_expr, entity_type_id, workflow_id, template, created_by)
@@ -76,6 +81,9 @@ BEGIN
   INSERT INTO org_employees (tenant_id, user_id, name, is_root) VALUES (t, NULL, 'Org Cov Root', true) RETURNING id INTO root;
   INSERT INTO org_employees (tenant_id, user_id, parent_id, name, title, department, email) VALUES (t, u, root, 'Org Cov', 'Engineer', 'engineering', 'org-cov@example.invalid');
   INSERT INTO org_directory_sync_runs (tenant_id, status, triggered_by) VALUES (t, 'completed', u);
+  INSERT INTO tenant_settings (tenant_id, default_timezone) VALUES (t, 'UTC');
+  -- A tenant-kind request carries no user id, so per-user erasure checks on __USER__ stay clean (#1212).
+  INSERT INTO superset_erasure_requests (tenant_id, kind, requested_at) VALUES (t, 'tenant', now());
 
   INSERT INTO admin_audit_log (tenant_id, actor_id, actor_type, resource_type, resource_id, action) VALUES (t, u, 'user', 'ticket', inst, 'created');
   INSERT INTO admin_audit_log_daily_rollup (tenant_id, day, resource_type, action) VALUES (t, current_date, 'ticket', 'created');

@@ -35,6 +35,18 @@ export default defineConfig(({ mode }) => {
       target: "es2022",
       // Warning only (raw kB); the gate is the gzip budget in scripts/check-entry-size.mjs, run by `build`.
       chunkSizeWarningLimit: 680,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            // Vite/Rollup normalises module IDs to forward slashes across all platforms
+            // English only: the other locales are dynamic imports (see loadLocale in
+            // src/i18n.ts) and must stay separate chunks to load on demand (#1120).
+            if (id.includes("/locales/en/")) {
+              return "locales";
+            }
+          },
+        },
+      },
     },
     optimizeDeps: { esbuildOptions: { target: "es2022" } },
     server: {

@@ -1,7 +1,14 @@
 import { metrics } from "@opentelemetry/api";
 import { Queue } from "./bullmq.js";
-import { getRedis } from "@platform/redis";
+import {
+  getRedis,
+  readSupersetSelfcheck,
+  readSupersetSweptAt,
+  readSupersetUnreconciledCount,
+  readSupersetUnreconciledEntries,
+} from "@platform/redis";
 import { env } from "@platform/config";
+import { logger } from "@platform/logger";
 import { prometheusExporter } from "./instrumentation.js";
 import { PrometheusSerializer } from "@opentelemetry/exporter-prometheus";
 import { SCHEDULE_DURATION_BUCKETS_MS } from "./schedule-duration-buckets.js";
@@ -42,6 +49,8 @@ const queueNames = [
   "connector-inbound",
   "connector-poll",
   "mention-resolution",
+  "superset-erasure",
+  "superset-erasure-reconcile",
 ];
 
 // Cache Queue instances to avoid re-creating them on every scrape
@@ -374,6 +383,17 @@ export const scheduleExecutionTotal = meter.createCounter(
       "Outcomes of individual schedule_rule fires (success/failed, with error_code)",
   },
 );
+// ADR-017 addendum 2026-11-30, condition C1: every time the minimum fire interval held a schedule rule
+// back, so thinning is never silent. path="live": the tick pushed a rule's next fire later than its
+// cron would have; path="catch_up": missed fires dropped to keep a catch-up window at the floor (one
+// per step that skipped slots). No tenant or rule label (cardinality); the warning log has the ids.
+export const scheduleFiresThinnedTotal = meter.createCounter(
+  "openwind_schedule_fires_thinned_total",
+  {
+    description:
+      "Times the schedule minimum fire interval held a rule back (live) or dropped missed fires (catch_up)",
+  },
+);
 export const scheduleCatchUpTotal = meter.createCounter(
   "openwind_schedule_catch_up_total",
   {
@@ -413,6 +433,155 @@ export const mentionRecordFailureTotal = meter.createCounter(
       "Resolved mentions the mention-resolution worker failed to record on a comment",
   },
 );
+
+// docs/specs/superset-gdpr-erasure.md (#728) — the outcome of a Superset erasure job. "failed" is
+// counted once, when the last retry is spent: that erasure never completed and needs an operator
+// (docs/runbooks/superset-erasure.md). Deliberately unlabelled by tenant: the tenantId stays in the log.
+export const supersetErasureTotal = meter.createCounter(
+  "openwind_superset_erasure_total",
+  {
+    description:
+      "Superset erasure jobs by outcome (completed, failed after the last retry, not_queued, unverified, reconciled, or breached: still open 30 days after it was owed)",
+  },
+);
+
+// #1137: the worker's Superset erasure self-check (apps/worker/src/superset-erasure-selfcheck.ts), one
+// count per run. "mismatch": Superset and this platform disagree on whether Stage 2 is on;
+// "smoke_failed": the status route or the no-op smoke erase failed; "unreachable": Superset could not
+// be asked; "skipped": SUPERSET_DEPLOYMENT=off and Superset not reporting Stage 2 on, so nothing is expected.
+export const supersetErasureSelfcheckTotal = meter.createCounter(
+  "openwind_superset_erasure_selfcheck_total",
+  { description: "Superset erasure self-check runs by outcome" },
+);
+
+// 1 while the last self-check found Superset and the platform disagreeing on Stage 2, else 0. Read from
+// the result the worker keeps in Redis, so every process reports the same value and it is absent once
+// the worker has stopped checking, after which the API and purge answer "unverified" (counted by
+// outcome="unverified" when an erase or purge actually happens).
+const supersetErasureConfigMismatchGauge = meter.createObservableGauge(
+  "openwind_superset_erasure_config_mismatch",
+  {
+    description:
+      "1 when Superset and the platform disagree on whether Stage 2 is on (last self-check), else 0",
+  },
+);
+
+supersetErasureConfigMismatchGauge.addCallback(async (observableResult) => {
+  try {
+    const check = await readSupersetSelfcheck();
+    if (check) observableResult.observe(check.mismatch ? 1 : 0);
+  } catch (err) {
+    // A scrape must not fail on a Redis error, but a broken callback should be diagnosable.
+    logger.debug(
+      { err: String(err) },
+      "superset erasure config mismatch gauge callback failed",
+    );
+  }
+});
+
+// #1138: count of unreconciled Superset erasures (a deleted user or a purged tenant with no
+// superset_erasure.completed record) older than 1 hour, computed by
+// apps/worker/src/superset-erasure-reconcile.ts every 5 minutes and stored in Redis. One unlabelled
+// series, so `max()`/`sum()` and `{{ $value }}` in the alerts read the real count.
+const supersetErasureUnreconciledGauge = meter.createObservableGauge(
+  "openwind_superset_erasure_unreconciled_older_than_1h",
+  {
+    description:
+      "Count of Superset erasures (user or tenant) with no completed record that are older than 1 hour",
+  },
+);
+
+supersetErasureUnreconciledGauge.addCallback(async (observableResult) => {
+  try {
+    const count = await readSupersetUnreconciledCount();
+    if (count !== null) observableResult.observe(count);
+  } catch (err) {
+    logger.debug(
+      { err: String(err) },
+      "superset erasure unreconciled count gauge callback failed",
+    );
+  }
+});
+
+// #1141, #1195: how long a tenant's oldest unreconciled erasure has gone without a completed record.
+// The age is read from the audit row's created_at (stored with the entry) and evaluated at scrape
+// time, so it keeps growing between sweeps and does not depend on how long the series has existed:
+// a missed sweep or a Prometheus restart delays an alert on it but cannot reset it.
+// The only label is the tenant id. A per-erasure label would keep publishing a pseudonymous
+// identifier of an erased person for as long as the process lives, so the subject is found in the
+// audit log (runbook), not here.
+//
+// The SDK keeps exporting an observable gauge series at its last observed value after the callback
+// stops observing it (cumulative temporality, verified on sdk-metrics 2.10), so a tenant whose last
+// erasure completed would stay frozen at its last age and an alert on it could never clear. A tenant
+// that leaves the list is therefore observed once as 0, which the exporter then holds until the
+// process restarts. The series count is bounded by the number of tenants.
+const supersetErasureOldestOpenAgeGauge = meter.createObservableGauge(
+  "openwind_superset_erasure_oldest_open_age_seconds",
+  {
+    description:
+      "Seconds since the audit row of the oldest unreconciled Superset erasure of a tenant; 0 once the tenant has none open",
+  },
+);
+
+let observedErasureTenants = new Set<string>();
+
+supersetErasureOldestOpenAgeGauge.addCallback(async (observableResult) => {
+  try {
+    const entries = await readSupersetUnreconciledEntries();
+    // No data (Redis down, or the snapshot expired): leave every series where it is.
+    if (entries === null) return;
+    const nowMs = Date.now();
+    const oldestByTenant = new Map<string, number>();
+    for (const entry of entries) {
+      const seen = oldestByTenant.get(entry.tenantId);
+      if (seen === undefined || entry.createdAt < seen) {
+        oldestByTenant.set(entry.tenantId, entry.createdAt);
+      }
+    }
+    for (const [tenantId, createdAt] of oldestByTenant) {
+      observableResult.observe(Math.max(0, (nowMs - createdAt) / 1000), {
+        tenant_id: tenantId,
+      });
+    }
+    for (const tenantId of observedErasureTenants) {
+      if (!oldestByTenant.has(tenantId)) {
+        observableResult.observe(0, { tenant_id: tenantId });
+      }
+    }
+    observedErasureTenants = new Set(oldestByTenant.keys());
+  } catch (err) {
+    logger.debug(
+      { err: String(err) },
+      "superset erasure oldest-open-age gauge callback failed",
+    );
+  }
+});
+
+// #1195 S-N1: when the reconcile sweep last published a snapshot, in epoch seconds. A stopped or
+// failing monitor leaves this where it was, so `time() - this` grows and SupersetErasureMonitorStalled
+// fires: otherwise a dead sweep would freeze the age gauges and no alert on them could ever fire.
+// Read from Redis (the key outlives the snapshot), so the API and the worker report the same value;
+// absent when nothing has been published, or after an operator set SUPERSET_DEPLOYMENT=off.
+const supersetErasureLastSweepGauge = meter.createObservableGauge(
+  "openwind_superset_erasure_last_sweep_timestamp_seconds",
+  {
+    description:
+      "Unix time, in seconds, at which the Superset erasure reconcile sweep last published a snapshot",
+  },
+);
+
+supersetErasureLastSweepGauge.addCallback(async (observableResult) => {
+  try {
+    const sweptAt = await readSupersetSweptAt();
+    if (sweptAt !== null) observableResult.observe(sweptAt);
+  } catch (err) {
+    logger.debug(
+      { err: String(err) },
+      "superset erasure last-sweep gauge callback failed",
+    );
+  }
+});
 
 // docs/specs/retention-classes.md — rows removed by the retention sweep, so a
 // sweep that deletes nothing (the pre-fix silent no-op) is visible on a dashboard.

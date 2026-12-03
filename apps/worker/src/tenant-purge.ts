@@ -61,7 +61,12 @@
  * each DELETE targets by tenant_id and missing rows are a no-op.
  */
 
-import { Worker } from "@platform/telemetry";
+import { Worker, supersetErasureTotal } from "@platform/telemetry";
+import {
+  readSupersetSelfcheck,
+  resolveSupersetErasureMode,
+  supersetErasureOwed,
+} from "@platform/redis";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   db,
@@ -70,6 +75,7 @@ import {
   withTenantPurgeContext,
   withEventLogMaintenanceContext,
   purgeTenantDataFromPluginSchema,
+  openSupersetErasureRequest,
 } from "@platform/db";
 import {
   tenants,
@@ -81,13 +87,16 @@ import {
   installedPlugins,
   pluginErrors,
   pluginDefinitions,
+  tenantSettings,
 } from "@platform/db";
+import { env, supersetErasureMode } from "@platform/config";
 import { logger } from "@platform/logger";
 import { writeAuditEntry, anonymizeAuditLogForTenant } from "@platform/audit";
 import { deleteTenantFiles } from "@platform/files";
 import { deleteSandboxHandoverCredentials } from "@platform/auth";
 import { connection } from "./queues.js";
 import { enqueueSupersetCacheFlush } from "./superset-cache-flush.js";
+import { enqueueSupersetErasure } from "./superset-erasure.js";
 
 import {
   entityInstances,
@@ -114,8 +123,11 @@ import {
   ticketLabels,
   entityInstanceTags,
   teams,
+  teamMembers,
   services,
   onCallSchedules,
+  onCallRotations,
+  onCallScheduleNotices,
   notificationPolicies,
   scheduleRules,
   scheduleExecutions,
@@ -142,8 +154,11 @@ export const PURGED_TENANT_TABLES: readonly string[] = [
   "files",
   "schedule_rules",
   "notification_policies",
+  "on_call_schedule_notices",
   "on_call_schedules",
+  "on_call_rotations",
   "services",
+  "team_members",
   "teams",
   "workflow_transitions",
   "workflow_states",
@@ -165,6 +180,7 @@ export const PURGED_TENANT_TABLES: readonly string[] = [
   "plugin_errors",
   "installed_plugins",
   "idempotency_keys",
+  "tenant_settings",
 ];
 
 /**
@@ -178,15 +194,33 @@ export const ERASURE_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "aggregate counts only (resource_type/action/day), no personal data",
   tenant_usage_daily:
     "metering counts only, no personal data; retained for billing records",
+  superset_erasure_requests:
+    "what Superset still owes this tenant's erasure (#1212); kept until Superset has finished, and a closed row holds no identifier (CHECK)",
 };
 
 type PurgeJobData = { tenantId: string };
+
+// What this worker may assume about Superset: the local setting and, when it does not say Stage 2 is on,
+// Superset's own last self-check (#1137). Read once per purge run, so the request written with
+// purge.completed and the decision to queue the erasure afterwards cannot disagree (#1212).
+async function resolveSupersetState(): Promise<
+  ReturnType<typeof resolveSupersetErasureMode>
+> {
+  const localMode = supersetErasureMode(env);
+  return resolveSupersetErasureMode(
+    localMode,
+    localMode === "full" ? null : await readSupersetSelfcheck(),
+  );
+}
 
 // Everything that lives outside the database and runs after the purge commits. Each step is
 // best-effort and idempotent, so a retried job can safely run it again: a crash after the status
 // flip to 'purged' would otherwise leave the files and the Redis handover key behind, because a
 // retry returns early on a purged tenant.
-async function cleanUpOutsideDatabase(tenantId: string): Promise<void> {
+async function cleanUpOutsideDatabase(
+  tenantId: string,
+  superset?: ReturnType<typeof resolveSupersetErasureMode>,
+): Promise<void> {
   // M3: delete on-disk files after DB transaction commits (best-effort). Wrapped so a
   // transient failure here (review finding, PR #828) doesn't fail the job and leave the
   // already-committed DB purge + audit entry above looking like a failed run -- the
@@ -220,6 +254,58 @@ async function cleanUpOutsideDatabase(tenantId: string): Promise<void> {
   // #728: Superset caches query results (including this tenant's) under keys that are not
   // namespaced by tenant, so the cache is flushed once after the purge. Never throws.
   await enqueueSupersetCacheFlush(tenantId, "tenant_purged");
+
+  // #728: with Stage 2 on, Superset holds this tenant's user accounts, queries and logs. The
+  // erasure retries until it finishes and records the outcome. If it cannot even be queued, this
+  // purge job fails so its own retry (the "already purged" path) queues it again.
+  //
+  // #1137: "on" is what Superset reports (the worker self-check), not only this process's own
+  // SUPERSET_DEPLOYMENT / SUPERSET_OAUTH_CLIENT_ID. With SUPERSET_DEPLOYMENT=off nothing waits on
+  // Superset. When the deployment is on, this process says Stage 2 is off and Superset has not confirmed
+  // that, the purge must not look finished: it fails, so the job shows as failed (and its retry
+  // looks again) instead of leaving a tenant's Superset accounts behind with no signal.
+  const resolved = superset ?? (await resolveSupersetState());
+  const { mode, verified, overridden } = resolved;
+  // #1212: a retry of a purge whose first run predates requests (or ran while Superset was off)
+  // still records what Superset owes before anything is queued. The first run (which passes
+  // `superset`) already wrote it with purge.completed. Idempotent: an existing request keeps its
+  // earlier requested_at.
+  if (!superset && supersetErasureOwed(resolved)) {
+    await withTenantContext(tenantId, (tx) =>
+      openSupersetErasureRequest(tx, {
+        tenantId,
+        target: { kind: "tenant" },
+        requestedAt: new Date(),
+      }),
+    );
+  }
+  if (overridden) {
+    logger.error(
+      { tenantId },
+      "tenant-purge: Superset reports Stage 2 is on but the worker has SUPERSET_DEPLOYMENT off or no SUPERSET_OAUTH_CLIENT_ID; erasing in Superset anyway",
+    );
+  }
+  if (mode === "full") {
+    if (
+      !(await enqueueSupersetErasure(
+        { kind: "tenant", tenantId },
+        { force: overridden },
+      ))
+    ) {
+      throw new Error(
+        "tenant-purge: the Superset erasure could not be queued; retrying the purge job",
+      );
+    }
+  } else if (mode === "cache-only" && !verified) {
+    supersetErasureTotal.add(1, { outcome: "unverified" });
+    logger.error(
+      { tenantId },
+      "tenant-purge: Superset's Stage 2 state could not be confirmed, so it is not known whether Superset holds this tenant's accounts; see docs/runbooks/superset-erasure.md",
+    );
+    throw new Error(
+      "tenant-purge: the Superset erasure could not be verified (no fresh self-check result); retrying the purge job",
+    );
+  }
 }
 
 export const tenantPurgeWorker = new Worker<PurgeJobData>(
@@ -357,9 +443,16 @@ export const tenantPurgeWorker = new Worker<PurgeJobData>(
         .delete(notificationPolicies)
         .where(eq(notificationPolicies.tenantId, tenantId));
       await tx
+        .delete(onCallScheduleNotices)
+        .where(eq(onCallScheduleNotices.tenantId, tenantId));
+      await tx
         .delete(onCallSchedules)
         .where(eq(onCallSchedules.tenantId, tenantId));
+      await tx
+        .delete(onCallRotations)
+        .where(eq(onCallRotations.tenantId, tenantId));
       await tx.delete(services).where(eq(services.tenantId, tenantId));
+      await tx.delete(teamMembers).where(eq(teamMembers.tenantId, tenantId));
       await tx.delete(teams).where(eq(teams.tenantId, tenantId));
       logger.info(
         { tenantId },
@@ -467,22 +560,33 @@ export const tenantPurgeWorker = new Worker<PurgeJobData>(
       await tx
         .delete(idempotencyKeys)
         .where(eq(idempotencyKeys.tenantId, tenantId));
+
+      // Organization settings (#1158)
+      await tx
+        .delete(tenantSettings)
+        .where(eq(tenantSettings.tenantId, tenantId));
     });
 
-    // Mark the tenant row as 'purged' (keeps a tombstone for audit trail).
-    // app_user can't change tenants.status (#408); tenant_lifecycle_role can.
+    // Mark the tenant row as 'purged' (keeps a tombstone for audit trail, minus the sandbox
+    // logo -- R12, an image the prospect supplied). app_user can't change tenants.status (#408);
+    // tenant_lifecycle_role can (and may clear logo, 0155).
     await withTenantLifecycleContext((tx) =>
       tx
         .update(tenants)
-        .set({ status: "purged", updatedAt: new Date() })
+        .set({ status: "purged", logo: null, updatedAt: new Date() })
         .where(and(eq(tenants.id, tenantId), eq(tenants.status, "deleted"))),
     );
 
     // G5: write purge completion to the audit log. Inside the tenant context:
     // on plain `db` RLS rejects the insert for app_user, failing the job
     // after the status flip above has committed, so every retry fails again.
-    await withTenantContext(tenantId, (tx) =>
-      writeAuditEntry(tx, {
+    //
+    // #1212: when Superset owes this tenant's erasure, the request commits in the same transaction,
+    // so a purge that finished cannot be missing from what the sweep reads.
+    const superset = await resolveSupersetState();
+    const supersetOwed = supersetErasureOwed(superset);
+    await withTenantContext(tenantId, async (tx) => {
+      await writeAuditEntry(tx, {
         tenantId,
         actorId: "system",
         actorType: "system",
@@ -491,15 +595,22 @@ export const tenantPurgeWorker = new Worker<PurgeJobData>(
         action: "purge.completed",
         afterSnapshot: { status: "purged" },
         metadata: { jobId: job.id, attemptsMade: job.attemptsMade },
-      }),
-    );
+      });
+      if (supersetOwed) {
+        await openSupersetErasureRequest(tx, {
+          tenantId,
+          target: { kind: "tenant" },
+          requestedAt: new Date(),
+        });
+      }
+    });
 
     logger.info(
       { tenantId },
       "tenant-purge: DB purge complete — tenant marked purged",
     );
 
-    await cleanUpOutsideDatabase(tenantId);
+    await cleanUpOutsideDatabase(tenantId, superset);
 
     logger.info({ tenantId }, "tenant-purge: complete");
   },

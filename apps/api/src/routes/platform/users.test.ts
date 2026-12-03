@@ -27,8 +27,44 @@ const { mockEnqueueFlush } = vi.hoisted(() => ({ mockEnqueueFlush: vi.fn() }));
 vi.mock("../../lib/superset-cache-flush-queue.js", () => ({
   enqueueSupersetCacheFlush: mockEnqueueFlush,
 }));
+const { mockEnqueueErasure, mockResolveState } = vi.hoisted(() => ({
+  mockEnqueueErasure: vi.fn(),
+  mockResolveState: vi.fn(),
+}));
+vi.mock("../../lib/superset-erasure-queue.js", () => ({
+  eraseUserInSuperset: mockEnqueueErasure,
+  resolveSupersetErasureState: mockResolveState,
+}));
+// The rule itself is unit-tested in packages/redis; here only that the route obeys it (#1212).
+const { mockOwed } = vi.hoisted(() => ({ mockOwed: vi.fn() }));
+vi.mock("@platform/redis", () => ({ supersetErasureOwed: mockOwed }));
+const { mockOpenRequest } = vi.hoisted(() => ({ mockOpenRequest: vi.fn() }));
+const SUPERSET_STATE = {
+  localMode: "full",
+  mode: "full",
+  verified: true,
+  overridden: false,
+};
+// What eraseUserInSuperset (unit-tested in superset-erasure-queue.test.ts) answers here.
+const QUEUED = {
+  status: "queued",
+  switchIgnored: false,
+  message: "The user's Superset data is being erased.",
+};
 // Export routes have their own test (user-export.test.ts).
 vi.mock("./user-export.js", () => ({ userExportRouter: new Hono() }));
+const { mockResolveTenantMembers } = vi.hoisted(() => ({
+  mockResolveTenantMembers: vi.fn(),
+}));
+vi.mock("../../lib/ensure-user-refs.js", () => ({
+  resolveTenantMembers: mockResolveTenantMembers,
+}));
+const { mockErasureRateLimit } = vi.hoisted(() => ({
+  mockErasureRateLimit: vi.fn(),
+}));
+vi.mock("../../lib/rate-limit-tiers.js", () => ({
+  enforceErasureRateLimit: mockErasureRateLimit,
+}));
 vi.mock("../../services/user-erasure.js", () => ({
   eraseUserFromTenant: (...args: unknown[]) => mockEraseUserFromTenant(...args),
 }));
@@ -45,6 +81,7 @@ vi.mock("@platform/audit", async (importOriginal) => {
 vi.mock("@platform/db", () => ({
   db: {},
   withTenantContext: (...args: unknown[]) => mockWithTenantContext(...args),
+  openSupersetErasureRequest: (...args: unknown[]) => mockOpenRequest(...args),
   tenantUsers: {
     tenantId: "tenantId",
     userId: "userId",
@@ -77,7 +114,7 @@ vi.mock("@platform/auth", () => ({
 const mockListOrgUsers = vi.fn();
 const mockListUserRolesByUserId = vi.fn();
 const mockInvalidateUserCache = vi.fn();
-const mockDeleteUser = vi.fn().mockResolvedValue(undefined);
+const mockDeleteUser = vi.fn().mockResolvedValue(true);
 
 vi.mock("../../lib/zitadel-management.js", () => ({
   listOrgUsers: (...args: unknown[]) => mockListOrgUsers(...args),
@@ -169,7 +206,172 @@ describe("GET /users", () => {
   describe("DELETE /users/:userId", () => {
     beforeEach(() => {
       vi.clearAllMocks();
-      mockEraseUserFromTenant.mockResolvedValue({ rotatedApiKeys: [] });
+      mockEraseUserFromTenant.mockResolvedValue({
+        rotatedApiKeys: [],
+        wasMember: true,
+        reportingAuditRowsPseudonymised: 3,
+      });
+      mockEnqueueErasure.mockResolvedValue(QUEUED);
+      mockResolveState.mockResolvedValue(SUPERSET_STATE);
+      mockOwed.mockReturnValue(false);
+      mockOpenRequest.mockResolvedValue(undefined);
+      mockDeleteUser.mockResolvedValue(true);
+      mockErasureRateLimit.mockResolvedValue({
+        allowed: true,
+        remaining: 9,
+        resetAt: 0,
+      });
+      // Every id asked about is a member, unless a test says otherwise.
+      mockResolveTenantMembers.mockImplementation(
+        (_tenantId: string, ids: string[]) => Promise.resolve(new Set(ids)),
+      );
+    });
+
+    it("refuses an admin erasing themselves with 403, before anything runs", async () => {
+      const res = await makeApp().request("/users/user-bbb", {
+        method: "DELETE",
+      });
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({
+        error: "CANNOT_ERASE_SELF",
+        message: "You cannot erase your own account.",
+      });
+      expect(mockErasureRateLimit).not.toHaveBeenCalled();
+      expect(mockResolveTenantMembers).not.toHaveBeenCalled();
+      expect(mockEraseUserFromTenant).not.toHaveBeenCalled();
+      expect(mockDeleteUser).not.toHaveBeenCalled();
+    });
+
+    it("answers 429 with Retry-After once the admin's erase budget is spent, and erases nothing", async () => {
+      const resetAt = Math.ceil(Date.now() / 1000) + 30;
+      mockErasureRateLimit.mockResolvedValueOnce({
+        allowed: false,
+        remaining: 0,
+        resetAt,
+      });
+
+      const res = await makeApp().request("/users/target-user-123", {
+        method: "DELETE",
+      });
+
+      expect(res.status).toBe(429);
+      expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
+      expect(mockErasureRateLimit).toHaveBeenCalledWith(
+        "tenant-aaa",
+        "user-bbb",
+      );
+      expect(mockEraseUserFromTenant).not.toHaveBeenCalled();
+      expect(mockDeleteUser).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["fails", () => mockDeleteUser.mockResolvedValueOnce(false)],
+      ["throws", () => mockDeleteUser.mockRejectedValueOnce(new Error("down"))],
+    ])(
+      "answers 502, not success, when the Zitadel delete %s; the data erase and Superset step still ran",
+      async (_how, arrange) => {
+        arrange();
+        mockWithTenantContext.mockImplementationOnce((_tenantId, cb) => cb({}));
+
+        const res = await makeApp().request("/users/target-user-123", {
+          method: "DELETE",
+        });
+
+        expect(res.status).toBe(502);
+        expect(await res.json()).toEqual({
+          success: false,
+          error: "SIGN_IN_NOT_REMOVED",
+          message:
+            "The user's data was erased, but their sign-in could not be removed. Try again.",
+          superset: QUEUED,
+        });
+        expect(mockEraseUserFromTenant).toHaveBeenCalledTimes(1);
+        expect(mockEnqueueErasure).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("refuses an id outside the admin's organisation with 404 and erases nothing", async () => {
+      mockResolveTenantMembers.mockResolvedValueOnce(new Set());
+
+      const res = await makeApp().request("/users/other-org-user", {
+        method: "DELETE",
+      });
+
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({
+        error: "NOT_FOUND",
+        message: "No user with this id in this organisation",
+      });
+      expect(mockResolveTenantMembers).toHaveBeenCalledWith(
+        "tenant-aaa",
+        ["other-org-user"],
+        "org-aaa",
+      );
+      expect(mockWithTenantContext).not.toHaveBeenCalled();
+      expect(mockEraseUserFromTenant).not.toHaveBeenCalled();
+      expect(mockWriteAuditEntry).not.toHaveBeenCalled();
+      expect(mockDeleteUser).not.toHaveBeenCalled();
+      expect(mockInvalidateUserCache).not.toHaveBeenCalled();
+      expect(mockEnqueueFlush).not.toHaveBeenCalled();
+      expect(mockEnqueueErasure).not.toHaveBeenCalled();
+    });
+
+    it("refuses with 404 when the membership lookup finds nothing, without asking the erasure", async () => {
+      // e.g. an id erased earlier: no tenant_users row, and no longer one of the org's Zitadel users.
+      mockResolveTenantMembers.mockResolvedValueOnce(new Set(["someone-else"]));
+
+      const res = await makeApp().request("/users/already-erased", {
+        method: "DELETE",
+      });
+
+      expect(res.status).toBe(404);
+      expect(mockDeleteUser).not.toHaveBeenCalled();
+    });
+
+    it("passes the membership it read to the Superset step, and replies with what happened (#728)", async () => {
+      mockEraseUserFromTenant.mockResolvedValueOnce({
+        rotatedApiKeys: [],
+        wasMember: false,
+        reportingAuditRowsPseudonymised: 0,
+      });
+      const notMember = {
+        status: "not_member",
+        switchIgnored: false,
+        message:
+          "Superset data was not erased because the user was not a member of this organisation.",
+      };
+      mockEnqueueErasure.mockResolvedValueOnce(notMember);
+      mockWithTenantContext.mockImplementationOnce((_tenantId, cb) => cb({}));
+      const res = await makeApp().request("/users/member-without-row", {
+        method: "DELETE",
+      });
+      expect(res.status).toBe(200);
+      expect(mockEnqueueErasure).toHaveBeenCalledWith(
+        expect.objectContaining({
+          subject: "member-without-row",
+          wasMember: false,
+        }),
+      );
+      expect(await res.json()).toEqual({ success: true, superset: notMember });
+      // The cache flush is global, not personal, so it still runs.
+      expect(mockEnqueueFlush).toHaveBeenCalledTimes(1);
+    });
+
+    it("passes an unverified Superset result through on a 200, so the admin sees a warning (#1137)", async () => {
+      const unverified = {
+        status: "unverified",
+        switchIgnored: false,
+        message:
+          "The user's data was erased here, but it could not be confirmed whether Superset holds an account for them. An operator must check Superset (see the Superset erasure runbook).",
+      };
+      mockEnqueueErasure.mockResolvedValueOnce(unverified);
+      mockWithTenantContext.mockImplementationOnce((_tenantId, cb) => cb({}));
+      const res = await makeApp().request("/users/some-member", {
+        method: "DELETE",
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true, superset: unverified });
     });
 
     it("audits each API key put on a forced rotation window (#688)", async () => {
@@ -179,6 +381,8 @@ describe("GET /users", () => {
           { id: "key-1", expiresAt: rotateBy },
           { id: "key-2", expiresAt: rotateBy },
         ],
+        wasMember: true,
+        reportingAuditRowsPseudonymised: 0,
       });
       mockWithTenantContext.mockImplementationOnce((_tenantId, cb) => cb({}));
 
@@ -236,7 +440,11 @@ describe("GET /users", () => {
           resourceType: "user",
           resourceId: auditResourceId("target-user-123"),
           action: "deleted",
-          metadata: { userId: "target-user-123" },
+          metadata: {
+            userId: "target-user-123",
+            wasMember: true,
+            reportingAuditRowsPseudonymised: 3,
+          },
         }),
       );
       expect(mockInvalidateUserCache).toHaveBeenCalled();
@@ -244,6 +452,103 @@ describe("GET /users", () => {
         expect.any(String),
         "user_erased",
       );
+      // The Zitadel user id is the subject Superset knows them by.
+      expect(mockEnqueueErasure).toHaveBeenCalledWith({
+        tenantId: tenantIdArg,
+        subject: "target-user-123",
+        wasMember: true,
+        state: SUPERSET_STATE,
+      });
+      expect(body.superset).toEqual(QUEUED);
+    });
+
+    describe("the Superset erasure request (#1212)", () => {
+      const erase = (wasMember: boolean) => {
+        mockEraseUserFromTenant.mockResolvedValueOnce({
+          rotatedApiKeys: [],
+          wasMember,
+          reportingAuditRowsPseudonymised: 0,
+        });
+        const mockTx = { marker: "tx" };
+        mockWithTenantContext.mockImplementationOnce((_t, cb) => cb(mockTx));
+        return { mockTx };
+      };
+
+      it("opens the request in the erasure transaction, after the audit row, for a member", async () => {
+        mockOwed.mockReturnValue(true);
+        const { mockTx } = erase(true);
+        await makeApp().request("/users/target-user-123", { method: "DELETE" });
+        expect(mockOwed).toHaveBeenCalledWith(SUPERSET_STATE);
+        expect(mockOpenRequest).toHaveBeenCalledTimes(1);
+        expect(mockOpenRequest).toHaveBeenCalledWith(
+          mockTx,
+          expect.objectContaining({
+            target: {
+              kind: "user",
+              subject: "target-user-123",
+              subjectHash: auditResourceId("target-user-123"),
+            },
+            requestedAt: expect.any(Date),
+          }),
+        );
+        const deletedAudit =
+          mockWriteAuditEntry.mock.invocationCallOrder.at(-1);
+        expect(mockOpenRequest.mock.invocationCallOrder[0]).toBeGreaterThan(
+          deletedAudit ?? 0,
+        );
+      });
+
+      it("still opens the request when Superset's state is unconfirmed, and the reply says so (pins the part 1 behaviour, #1212)", async () => {
+        mockOwed.mockReturnValue(true);
+        erase(true);
+        const unverified = {
+          status: "unverified",
+          switchIgnored: false,
+          message: "could not be confirmed",
+        };
+        mockEnqueueErasure.mockResolvedValueOnce(unverified);
+        const res = await makeApp().request("/users/target-user-123", {
+          method: "DELETE",
+        });
+        expect(res.status).toBe(200);
+        expect(mockOpenRequest).toHaveBeenCalledTimes(1);
+        expect(await res.json()).toEqual({
+          success: true,
+          superset: unverified,
+        });
+      });
+
+      it("opens no request for someone who was not a member", async () => {
+        mockOwed.mockReturnValue(true);
+        erase(false);
+        await makeApp().request("/users/target-user-123", { method: "DELETE" });
+        expect(mockOpenRequest).not.toHaveBeenCalled();
+      });
+
+      it("opens no request when Superset owes nothing", async () => {
+        mockOwed.mockReturnValue(false);
+        erase(true);
+        await makeApp().request("/users/target-user-123", { method: "DELETE" });
+        expect(mockOpenRequest).not.toHaveBeenCalled();
+      });
+
+      it("fails the erasure, and does not queue Superset, when the request cannot be written", async () => {
+        mockOwed.mockReturnValue(true);
+        erase(true);
+        mockOpenRequest.mockRejectedValueOnce(new Error("db down"));
+        const res = await makeApp().request("/users/target-user-123", {
+          method: "DELETE",
+        });
+        expect(res.status).toBe(500);
+        expect(mockEnqueueErasure).not.toHaveBeenCalled();
+      });
+    });
+
+    it("queues no Superset erasure when the platform erasure fails (#728)", async () => {
+      mockEraseUserFromTenant.mockRejectedValueOnce(new Error("boom"));
+      mockWithTenantContext.mockImplementationOnce((_tenantId, cb) => cb({}));
+      await makeApp().request("/users/target-user-123", { method: "DELETE" });
+      expect(mockEnqueueErasure).not.toHaveBeenCalled();
     });
 
     it("queues no Superset cache flush when the erasure fails (#728)", async () => {
@@ -275,7 +580,11 @@ describe("GET /users", () => {
       expect(deleted.resourceId).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
       );
-      expect(deleted.metadata).toEqual({ userId: "256000000000000001" });
+      expect(deleted.metadata).toEqual({
+        userId: "256000000000000001",
+        wasMember: true,
+        reportingAuditRowsPseudonymised: 3,
+      });
     });
 
     it("does not audit or touch Zitadel when the erasure fails", async () => {

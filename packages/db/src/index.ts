@@ -23,9 +23,13 @@ export {
   withTenantAndUserContext,
   setOutboxSweeperRole,
   setScheduleSweeperRole,
+  setAccessLogRetentionRole,
+  setReportingAuditRetentionRole,
+  setOncallRotationSweeperRole,
   withPlatformAdminContext,
   withTenantLifecycleContext,
   withTenantPurgeContext,
+  withTenantPurgeRoleSavepoint,
   withEventLogMaintenanceContext,
 } from "./middleware.js";
 export type { DbOrTx } from "./middleware.js";
@@ -35,11 +39,26 @@ export {
   connectorInstallationFilter,
   connectorDefinitionExists,
 } from "./connector-credentials.js";
+export {
+  MODULE_CATALOG,
+  ModuleCatalogEntrySchema,
+  syncModuleCatalog,
+  syncModuleCatalogAsUrl,
+  type ModuleCatalogEntry,
+  type ModuleCatalogExecutor,
+} from "./module-catalog.js";
+export {
+  openSupersetErasureRequest,
+  failSupersetErasureRequest,
+  closeSupersetErasureRequests,
+} from "./superset-erasure-requests.js";
+export type { SupersetErasureRequestTarget } from "./superset-erasure-requests.js";
 export { isUniqueViolation, isCheckViolation } from "./errors.js";
 export {
   toPlatformAdminSandboxView,
   extendSandboxTrial,
   endSandboxTrial,
+  setSandboxBranding,
   checkSandboxQuota,
   toProvisioningProgressView,
 } from "./platform-admin-view.js";
@@ -51,6 +70,7 @@ export {
   type ListPlatformAdminAuditLogOptions,
 } from "./platform-admin-audit.js";
 export type {
+  SandboxBrandingChange,
   PlatformAdminSandboxView,
   PlatformAdminSandboxRow,
   SandboxQuotaCheck,

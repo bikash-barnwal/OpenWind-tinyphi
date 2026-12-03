@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import React from "react";
 import { Dialog, DialogContent, DialogTitle, Button } from "@platform/ui";
 import { fetchWithAuth, API_URL } from "../../lib/api.js";
@@ -37,6 +38,7 @@ export function ExtendTrialDialog({
   onClose,
   onSaved,
 }: ExtendTrialDialogProps): React.ReactElement {
+  const { t } = useTranslation();
   const [days, setDays] = React.useState("7");
   const [saving, setSaving] = React.useState(false);
 
@@ -61,7 +63,9 @@ export function ExtendTrialDialog({
       onSaved();
     } catch (err) {
       showAlert(
-        err instanceof Error ? err.message : "Failed to extend the trial",
+        err instanceof Error
+          ? err.message
+          : t("platformAdmin.failedToExtendTrial"),
       );
     } finally {
       setSaving(false);
@@ -77,19 +81,25 @@ export function ExtendTrialDialog({
     >
       <DialogContent style={{ maxWidth: 440 }}>
         <DialogTitle asChild>
-          <h2 style={{ margin: 0, fontSize: 18 }}>Extend trial</h2>
+          <h2 style={{ margin: 0, fontSize: 18 }}>
+            {t("platformAdmin.extendTrial")}
+          </h2>
         </DialogTitle>
         <p style={{ color: "var(--text-secondary)", margin: "8px 0 16px" }}>
           <strong>{tenantName}</strong>:{" "}
           {currentEnd === null
-            ? "no trial end set."
+            ? t("platformAdmin.extendTrialNoEnd")
             : expired
-              ? `expired on ${formatDate(currentEnd)}.`
-              : `trial ends ${formatDate(currentEnd)}.`}
+              ? t("platformAdmin.extendTrialExpiredOn", {
+                  date: formatDate(currentEnd),
+                })
+              : t("platformAdmin.extendTrialEndsOn", {
+                  date: formatDate(currentEnd),
+                })}
         </p>
 
         <label className="form-label" htmlFor="pa-trial-days">
-          Extend by (days)
+          {t("platformAdmin.extendByDays")}
         </label>
         <input
           id="pa-trial-days"
@@ -103,13 +113,14 @@ export function ExtendTrialDialog({
 
         <p className="pa-muted" style={{ marginTop: 10 }} aria-live="polite">
           {valid
-            ? `New end: ${formatDate(base + parsed * DAY_MS)}`
-            : `Enter a whole number from 1 to ${MAX_DAYS}.`}
+            ? t("platformAdmin.newEnd", {
+                date: formatDate(base + parsed * DAY_MS),
+              })
+            : t("platformAdmin.enterWholeNumber", { max: MAX_DAYS })}
         </p>
         {expired && valid && (
           <p style={{ color: "var(--success)", fontSize: 13, margin: 0 }}>
-            This reactivates the sandbox: its users can sign in again straight
-            away.
+            {t("platformAdmin.reactivatesNote")}
           </p>
         )}
 
@@ -122,14 +133,18 @@ export function ExtendTrialDialog({
           }}
         >
           <Button variant="secondary" onClick={onClose} disabled={saving}>
-            Cancel
+            {t("platformAdmin.cancel")}
           </Button>
           <Button
             variant="primary"
             onClick={() => void handleSave()}
             disabled={!valid || saving}
           >
-            {saving ? "Saving…" : expired ? "Reactivate" : "Extend"}
+            {saving
+              ? t("platformAdmin.saving")
+              : expired
+                ? t("platformAdmin.reactivate")
+                : t("platformAdmin.extend")}
           </Button>
         </div>
       </DialogContent>

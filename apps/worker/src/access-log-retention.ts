@@ -19,12 +19,14 @@
  */
 
 import { sql } from "drizzle-orm";
-import { db } from "@platform/db";
+import { db, setAccessLogRetentionRole } from "@platform/db";
 import { logger } from "@platform/logger";
 import { Worker, Queue } from "@platform/telemetry";
 import { connection } from "./queues.js";
+import { runReportingAuditRetentionSweep } from "./reporting-audit-retention.js";
 
 const QUEUE_NAME = "access-log-retention";
+// Also hard-coded in migration 0158's admin_audit_log retention policies -- change both together.
 const RETENTION_DAYS = 90;
 /** Max rows aggregated+deleted per batch -- bounds one run's lock/memory footprint. */
 const BATCH_LIMIT = 5000;
@@ -36,19 +38,20 @@ const BATCH_LIMIT = 5000;
  */
 const MAX_BATCHES_PER_RUN = 20;
 
-// No withTenantContext/explicit tenant_id filter here -- same accepted
-// pattern as attachment-cleanup.ts's own cross-tenant sweep. This worker
-// runs under the privileged DB connection (not the app_user RLS role), so
-// admin_audit_log's RLS policies do not restrict these reads or deletes;
-// every write targets only rows older than the retention window, not
-// per-tenant row contents, so there is no cross-tenant data exposure.
+// No withTenantContext/explicit tenant_id filter: the sweep is cross-tenant by design and only
+// targets rows older than the retention window. The worker connects as app_user, which cannot
+// DELETE admin_audit_log (append-only, 0061), so the batch switches to access_log_retention_role
+// (migration 0158) for its transaction. That role is not BYPASSRLS; it has role-only policies and
+// column-scoped grants on admin_audit_log and admin_audit_log_daily_rollup, nothing else.
 async function runOneBatch(): Promise<number> {
   // MATERIALIZED forces Postgres to compute `batch` once and reuse that
   // exact row set for both the aggregate and the delete -- without it, a
   // multiply-referenced CTE can be inlined differently per reference on
   // some plans, which would risk aggregating one row set and deleting a
   // slightly different one.
-  const rows = await db.execute<{ deleted_count: number }>(sql`
+  return db.transaction(async (tx) => {
+    await setAccessLogRetentionRole(tx);
+    const rows = await tx.execute<{ deleted_count: number }>(sql`
     WITH batch AS MATERIALIZED (
       SELECT id, tenant_id, resource_type, action, date_trunc('day', created_at)::date AS day
       FROM admin_audit_log
@@ -75,17 +78,20 @@ async function runOneBatch(): Promise<number> {
     SELECT count(*)::int AS deleted_count FROM deleted
   `);
 
-  return rows[0]?.deleted_count ?? 0;
+    return rows[0]?.deleted_count ?? 0;
+  });
 }
 
-export async function runAccessLogRetentionSweep(): Promise<void> {
+async function sweepAccessLogDetailRows(): Promise<void> {
   let totalDeleted = 0;
+  let hitBatchCap = true;
   for (let batchNum = 0; batchNum < MAX_BATCHES_PER_RUN; batchNum++) {
     const deleted = await runOneBatch();
     totalDeleted += deleted;
     if (deleted < BATCH_LIMIT) {
       // Last batch was partial (or empty) -- nothing older than the
       // retention window remains right now.
+      hitBatchCap = false;
       break;
     }
   }
@@ -93,6 +99,51 @@ export async function runAccessLogRetentionSweep(): Promise<void> {
     { totalDeleted, retentionDays: RETENTION_DAYS },
     "access-log-retention: sweep complete",
   );
+  if (hitBatchCap) {
+    logger.warn(
+      {
+        totalDeleted,
+        maxBatches: MAX_BATCHES_PER_RUN,
+        batchLimit: BATCH_LIMIT,
+        retentionDays: RETENTION_DAYS,
+      },
+      "access-log-retention: stopped at the batch cap, a backlog remains for the next run",
+    );
+  }
+}
+
+/**
+ * Runs the access-log sweep, then the reporting-audit sweep. Each runs even if the other
+ * throws, and each failure is logged under its own name; the job still fails afterwards so
+ * BullMQ records it.
+ */
+export async function runAccessLogRetentionSweep(): Promise<void> {
+  const failures: unknown[] = [];
+  try {
+    await sweepAccessLogDetailRows();
+  } catch (err) {
+    logger.error(
+      { err: String(err) },
+      "access-log-retention: access-log detail sweep failed",
+    );
+    failures.push(err);
+  }
+  try {
+    await runReportingAuditRetentionSweep();
+  } catch (err) {
+    logger.error(
+      { err: String(err) },
+      "access-log-retention: reporting audit sweep failed",
+    );
+    failures.push(err);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(
+      failures,
+      "access-log-retention: access-log and reporting audit sweeps both failed",
+    );
+  }
 }
 
 export const accessLogRetentionWorker = new Worker(

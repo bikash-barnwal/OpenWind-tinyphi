@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import "../i18n.js";
 import {
   render,
   screen,
@@ -21,6 +22,24 @@ vi.mock("../lib/org-directory-client.js", () => ({
   getOrgSyncStatus: (): unknown => mockGetOrgSyncStatus(),
   triggerOrgSync: (): unknown => mockTriggerOrgSync(),
 }));
+
+// React Flow measures nodes with ResizeObserver / DOMMatrixReadOnly, which jsdom lacks.
+class ResizeObserverStub {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+vi.stubGlobal(
+  "DOMMatrixReadOnly",
+  class {
+    m22 = 1;
+  },
+);
+
+// React Flow and dagre load on first render; under a full parallel run that can exceed the
+// default 1s waitFor.
+const CHART_TIMEOUT_MS = 5000;
 
 const { OrgDirectoryPage } = await import("./org-directory.js");
 
@@ -85,6 +104,30 @@ const TREE = {
   },
 };
 
+// Over the small-organisation limit, so the chart opens to the default depth only.
+const FILLER = Array.from({ length: 60 }, (_, i) => ({
+  userId: `filler-${i}`,
+  parentId: "ceo",
+  name: `Filler ${i}`,
+  title: "Engineer",
+  department: "engineering",
+  email: `filler-${i}@example.com`,
+  isRoot: false,
+}));
+const BIG_TREE = {
+  root: ROOT,
+  nodesByParentId: { ...TREE.nodesByParentId, ceo: [VP, ...FILLER] },
+};
+
+// TREE padded with fillers under the CEO to exactly `total` people; "Hidden Report" stays at depth 4.
+function treeOfSize(total: number): typeof BIG_TREE {
+  const fillers = FILLER.slice(0, total - 5);
+  return {
+    root: ROOT,
+    nodesByParentId: { ...TREE.nodesByParentId, ceo: [VP, ...fillers] },
+  };
+}
+
 const SYNC_STATUS = {
   lastSyncedAt: new Date().toISOString(),
   lastSyncOk: true,
@@ -111,18 +154,80 @@ describe("OrgDirectoryPage", () => {
     vi.clearAllMocks();
   });
 
+  it("opens a small organisation fully expanded, even a long chain of managers", async () => {
+    render(<OrgDirectoryPage />);
+
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
+    // Hidden Report is four levels down: collapsed under the old depth-3 default
+    expect(screen.getByText("Hidden Report")).toBeTruthy();
+  });
+
+  it("still opens fully expanded at exactly 60 people", async () => {
+    mockGetOrgTree.mockResolvedValue(treeOfSize(60));
+    render(<OrgDirectoryPage />);
+
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
+    expect(screen.getByText("Hidden Report")).toBeTruthy();
+  });
+
+  it("falls back to the default depth at 61 people", async () => {
+    mockGetOrgTree.mockResolvedValue(treeOfSize(61));
+    render(<OrgDirectoryPage />);
+
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
+    expect(screen.queryByText("Hidden Report")).toBeNull();
+  });
+
+  it("keeps a large organisation collapsed below the default depth", async () => {
+    mockGetOrgTree.mockResolvedValue(BIG_TREE);
+    render(<OrgDirectoryPage />);
+
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
+    expect(screen.getByText("VP Person")).toBeTruthy();
+    expect(screen.queryByText("Hidden Report")).toBeNull();
+  });
+
   it("renders the tree with the root and default-expanded levels visible", async () => {
     render(<OrgDirectoryPage />);
 
-    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
     expect(screen.getByText("CEO Person")).toBeTruthy();
     expect(screen.getByText("VP Person")).toBeTruthy();
+  });
+
+  it("offers zoom in, zoom out and fit-view controls", async () => {
+    render(<OrgDirectoryPage />);
+
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
+    expect(
+      await screen.findByRole("button", { name: /zoom in/i }),
+    ).toBeTruthy();
+    expect(
+      await screen.findByRole("button", { name: /zoom out/i }),
+    ).toBeTruthy();
+    expect(
+      await screen.findByRole("button", { name: /fit view/i }),
+    ).toBeTruthy();
   });
 
   it("does not show the Sync now button for a non-admin", async () => {
     render(<OrgDirectoryPage />);
 
-    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
     expect(screen.queryByText("Sync now")).toBeNull();
   });
 
@@ -164,15 +269,20 @@ describe("OrgDirectoryPage", () => {
 
     render(<OrgDirectoryPage />);
 
-    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+      timeout: CHART_TIMEOUT_MS,
+    });
     expect(screen.getByText(/Last sync failed/)).toBeTruthy();
   });
 
   describe("search (R9 -- highlight a match and auto-expand its ancestor path)", () => {
     it("reveals a node that starts collapsed below the default expand depth", async () => {
+      mockGetOrgTree.mockResolvedValue(BIG_TREE);
       render(<OrgDirectoryPage />);
 
-      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+        timeout: CHART_TIMEOUT_MS,
+      });
       // LEAF_CHILD is depth 4, below the default depth-3 expand -- its
       // parent (LEAF) is rendered but not expanded, so LEAF_CHILD starts
       // genuinely absent from the DOM, not just visually collapsed.
@@ -189,9 +299,12 @@ describe("OrgDirectoryPage", () => {
     });
 
     it("leaves the tree unchanged and highlights nothing when the search matches no one", async () => {
+      mockGetOrgTree.mockResolvedValue(BIG_TREE);
       render(<OrgDirectoryPage />);
 
-      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+        timeout: CHART_TIMEOUT_MS,
+      });
 
       fireEvent.change(
         screen.getByPlaceholderText("Search by name or email…"),
@@ -206,7 +319,9 @@ describe("OrgDirectoryPage", () => {
     it("highlights the first match in tree order when multiple employees match (documents single-match behaviour)", async () => {
       render(<OrgDirectoryPage />);
 
-      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+        timeout: CHART_TIMEOUT_MS,
+      });
 
       // "Person" matches both CEO Person and VP Person. allNodes is built
       // root-first, then by nodesByParentId's own key order -- CEO comes
@@ -230,7 +345,9 @@ describe("OrgDirectoryPage", () => {
     it("keeps the highlighted card's border orange when it isn't hovered (#755)", async () => {
       render(<OrgDirectoryPage />);
 
-      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Acme Corp")).toBeTruthy(), {
+        timeout: CHART_TIMEOUT_MS,
+      });
 
       fireEvent.change(
         screen.getByPlaceholderText("Search by name or email…"),

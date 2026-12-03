@@ -92,6 +92,159 @@ groups:
           summary: "More than 10% of schedule rule fires are failing"
           description: "Schedule rule fires failed at {{ $value | humanizePercentage }} over the last 10 minutes."
 
+      # #728 (docs/specs/superset-gdpr-erasure.md): a user's or tenant's data may still be in
+      # Superset. outcome="failed": the erasure job spent every retry (about 26 hours) without
+      # finishing; its superset_erasure.failed audit row was written. outcome="not_queued": the job
+      # could not even be queued (Redis down), so nothing will retry it from the API. outcome="unverified"
+      # (#1137): a user erase or tenant purge ran while this service said Stage 2 is off and Superset
+      # had not confirmed that, so it is not known whether Superset still holds the data. Runbook:
+      # docs/runbooks/superset-erasure.md.
+      - alert: SupersetErasureFailed
+        expr: increase(openwind_superset_erasure_total{outcome=~"failed|not_queued|unverified"}[1h]) > 0
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "A Superset erasure did not complete ({{ $labels.outcome }})"
+          description: '{{ $value | printf "%.0f" }} Superset erasure(s) with outcome {{ $labels.outcome }} in the last hour (failed: ran out of retries; not_queued: could not be queued; unverified: the Stage 2 state of Superset could not be confirmed). Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md.'
+
+      # #1195 G-N4: an erasure was still open 30 days after the row that owed it, the GDPR Article 17
+      # target. The reconcile sweep writes one superset_erasure.breached audit row and counts it once
+      # (outcome="breached"), so this fires once per breach, for an hour. The erasure itself stays in
+      # SupersetErasurePending25d, which keeps firing past the 90-day window while the marker exists.
+      # Runbook: docs/runbooks/superset-erasure.md.
+      - alert: SupersetErasureBreached
+        expr: sum(increase(openwind_superset_erasure_total{outcome="breached"}[1h])) > 0
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "A Superset erasure passed its 30-day target"
+          description: '{{ $value | printf "%.0f" }} Superset erasure(s) were still open 30 days after they were owed (GDPR Article 17). Tell the Data Protection Officer and follow docs/runbooks/superset-erasure.md.'
+
+      # #1138: Superset erasures (a deleted user or a purged tenant) committed in OpenWind that have
+      # not completed in Superset after 1 hour. Unlike the 1h increase() alert above, this gauge alert
+      # stays firing as long as personal data remains in Superset with no completion record. The
+      # gauge is one unlabelled series holding the true count, so {{ $value }} is that count.
+      # Runbook: docs/runbooks/superset-erasure.md.
+      - alert: SupersetErasureUnreconciled
+        expr: max(openwind_superset_erasure_unreconciled_older_than_1h) > 0
+        for: 10m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Unreconciled Superset erasures older than 1 hour"
+          description: '{{ $value | printf "%.0f" }} Superset erasure(s) (user deletions or tenant purges) committed over 1 hour ago have not completed. The reconciler could not re-queue them, the erasure jobs are failing, or they ran out of retries. Follow docs/runbooks/superset-erasure.md.'
+
+      # #1141, #1195: a tenant whose oldest erasure has no superset_erasure.completed row after 7 days
+      # (warning) and after 25 days (critical), against the 30-day completion target under GDPR
+      # Article 17. Both read openwind_superset_erasure_oldest_open_age_seconds, whose value is the age
+      # of that tenant's oldest open audit row (worker sweep -> Redis -> scrape), not how long a series
+      # has existed: a missed sweep or a Prometheus restart cannot reset it, so the short `for:` only
+      # debounces. The gauge drops a tenant with nothing left open to 0, which resolves the alert.
+      # Terminally failed erasures are included, and the sweep keeps listing an erasure for 90 days, so
+      # the 25-day alert keeps firing past day 30 (the breach) instead of resolving. max by (tenant_id)
+      # collapses the API and worker exports. The only label is the tenant: the person is found in
+      # admin_audit_log (runbook), and no identifier of an erased subject is ever exported.
+      # Runbook: docs/runbooks/superset-erasure.md.
+      - alert: SupersetErasurePending7d
+        expr: max by (tenant_id) (openwind_superset_erasure_oldest_open_age_seconds) > 7 * 24 * 3600
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Superset erasure pending for more than 7 days"
+          description: "The oldest Superset erasure for tenant {{ $labels.tenant_id }} has had no completed record for more than 7 days. Target completion is 30 days under GDPR Article 17; follow docs/runbooks/superset-erasure.md."
+
+      - alert: SupersetErasurePending25d
+        expr: max by (tenant_id) (openwind_superset_erasure_oldest_open_age_seconds) > 25 * 24 * 3600
+        for: 15m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Superset erasure pending for more than 25 days"
+          description: "The oldest Superset erasure for tenant {{ $labels.tenant_id }} has had no completed record for more than 25 days. The 30-day target under GDPR Article 17 is less than 5 days away, or has passed if this has been firing for longer. Escalate per docs/runbooks/superset-erasure.md."
+
+      # #1195 S-N1: the reconcile sweep has not published a snapshot for 30 minutes (it runs every 5, and
+      # the snapshot itself expires after 15). Everything above reads that snapshot, and a stopped
+      # monitor leaves the age gauges frozen where they were, so an erasure at day 6 would stay at
+      # day 6 and SupersetErasurePending7d would never fire. This is the alert for that blind spot.
+      # max(): the API and the worker report the same value from Redis. The series is absent before the
+      # first publish and after an operator sets SUPERSET_DEPLOYMENT=off on purpose, so a deployment
+      # without Superset never raises it. Runbook: docs/runbooks/superset-erasure.md.
+      - alert: SupersetErasureMonitorStalled
+        expr: time() - max(openwind_superset_erasure_last_sweep_timestamp_seconds) > 30 * 60
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "The Superset erasure monitor has stopped publishing"
+          description: "The Superset erasure reconcile sweep has not published a snapshot for more than 30 minutes, so the pending-erasure alerts cannot be trusted and nothing is being re-queued. Check the worker and the sweep's mode (docs/runbooks/superset-erasure.md)."
+
+      # #1137: the worker's self-check (a repeatable job, 15 minutes by default) found Superset and the platform disagreeing on
+      # whether Stage 2 is on. Superset on with the id missing here is the dangerous direction: erasure
+      # would only flush the cache (the API and purge override it while the check is fresh). max(): the
+      # API and the worker each report the same value from Redis.
+      - alert: SupersetErasureConfigMismatch
+        expr: max(openwind_superset_erasure_config_mismatch) == 1
+        for: 10m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Superset and the platform disagree on whether Stage 2 is on"
+          description: "The Superset erasure self-check found Superset and the API or worker disagreeing on whether Stage 2 is on for over 10 minutes. Set SUPERSET_DEPLOYMENT=on and SUPERSET_OAUTH_CLIENT_ID on backend and worker (and the id on superset and superset-init); see docs/runbooks/superset-erasure.md."
+
+      # #1137: checks ran in the last hour (so a Superset is expected) but none passed: Superset is
+      # unreachable, its status route or the no-op smoke erase fails, or the platform disagrees with it.
+      # Erasure then cannot be verified and a user erase answers "unverified". A deployment with no
+      # Superset and SUPERSET_DEPLOYMENT=off records "skipped" and never raises this.
+      - alert: SupersetErasureSelfcheckFailing
+        expr: |
+          sum(increase(openwind_superset_erasure_selfcheck_total{outcome="ok"}[1h])) == 0
+          and
+          sum(increase(openwind_superset_erasure_selfcheck_total{outcome=~"mismatch|smoke_failed|unreachable"}[1h])) > 0
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "No Superset erasure self-check has passed in the last hour"
+          description: "The worker's Superset erasure self-check has not passed for an hour, so erasure cannot be verified. Follow docs/runbooks/superset-erasure.md (a deployment without Superset: leave SUPERSET_DEPLOYMENT=off)."
+
+      # Backstop for the alert above: a failed superset-erasure job stays in the queue until the worker's
+      # reconcile sweep removes it, about 5 minutes after it has been failed for 24 hours (#1140; BullMQ's own
+      # removeOnFail.age is lazy and is not relied on). So this also catches one the counter cannot see (a job BullMQ
+      # failed after it stalled twice, or a counter lost to a restart). It resolves when the job is removed, and a
+      # "resolved" notice does NOT mean the person was erased: the lasting record is the admin_audit_log, see
+      # docs/runbooks/superset-erasure.md.
+      - alert: SupersetErasureJobFailedInQueue
+        expr: bullmq_queue_depth{queue_name="superset-erasure",status="failed"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "A failed Superset erasure job is waiting in the queue"
+          description: '{{ $value | printf "%.0f" }} superset-erasure job(s) are in the failed state. Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md.'
+
+      # #1081: sustained HTTP 429 rate limiting on Superset erasure calls. Occasional 429s during a
+      # multi-call tenant purge are delayed without consuming retry attempts, but repeated delays
+      # across an hour signal misconfigured server/client limits or an upstream proxy answering 429
+      # long before MAX_RATE_LIMIT_DELAYS (up to 5 hours) is exhausted.
+      - alert: SupersetErasureRateLimited
+        expr: sum(increase(openwind_superset_erasure_total{outcome="rate_limited"}[1h])) > 10
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Superset erasure jobs are frequently rate-limited"
+          description: '{{ $value | printf "%.0f" }} Superset erasure call(s) were rate-limited (HTTP 429) in the last hour. Erasure jobs are being delayed; check SUPERSET_ERASURE_RATE_LIMIT against the worker limiter and follow docs/runbooks/superset-erasure.md.'
+
       - alert: ScheduleTickDurationSLOBreach
         expr: histogram_quantile(0.99, sum by (le) (rate(openwind_schedule_tick_duration_ms_bucket[5m]))) > 5000
         for: 5m

@@ -63,3 +63,33 @@ export async function closeRedis(): Promise<void> {
   _cacheClient = null;
   await Promise.all(clients.flatMap((c) => (c ? [c.quit()] : [])));
 }
+
+export {
+  SUPERSET_SELFCHECK_KEY,
+  SUPERSET_UNRECONCILED_KEY,
+  SUPERSET_UNRECONCILED_ENTRIES_KEY,
+  SUPERSET_UNRECONCILED_TENANT_COUNTS_KEY,
+  SUPERSET_SWEPT_AT_KEY,
+  SUPERSET_SWEPT_AT_TTL_SECONDS,
+  SUPERSET_UNRECONCILED_TTL_SECONDS,
+  SUPERSET_UNRECONCILED_ENTRY_CAP,
+  supersetSelfcheckTtlSeconds,
+  SUPERSET_SELFCHECK_OUTCOMES,
+  writeSupersetSelfcheck,
+  readSupersetSelfcheck,
+  parseSupersetSelfcheck,
+  resolveSupersetErasureMode,
+  supersetErasureOwed,
+  writeSupersetUnreconciled,
+  readSupersetUnreconciledCount,
+  readSupersetUnreconciledEntries,
+  readSupersetUnreconciledTenantCounts,
+  readSupersetSweptAt,
+  clearSupersetSweptAt,
+} from "./superset-selfcheck.js";
+export type {
+  SupersetSelfcheckOutcome,
+  SupersetSelfcheckResult,
+  ResolvedSupersetErasureMode,
+  UnreconciledErasureEntry,
+} from "./superset-selfcheck.js";

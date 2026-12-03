@@ -214,7 +214,16 @@ export type AuditAction =
   // admin with a recorded reason, and a change to a workflow's override switch. Migration
   // 0146_workflows_state_override.sql extends the DB CHECK constraint in the same commit.
   | "workflow.state_overridden"
-  | "workflow.override_policy_updated";
+  | "workflow.override_policy_updated"
+  // #728 — the outcome of erasing a user's, or a purged tenant's, data from Superset (its metadata
+  // database and cache). Written by the superset-erasure worker as the system, with the same
+  // tenantId, resourceType and resourceId as the platform's own "deleted" or "purge.completed"
+  // row, so one search shows who asked and when Superset was cleaned. Migration
+  // 0156_superset_erasure_audit_actions.sql extends the DB CHECK constraint in the same commit.
+  | "superset_erasure.completed"
+  | "superset_erasure.failed"
+  // 0168: written once when an erasure is still open 30 days after the row that owed it (#1195).
+  | "superset_erasure.breached";
 
 export type AuditEntryInput = {
   tenantId: string;
@@ -522,6 +531,28 @@ export async function anonymizeAuditLogForTenant(
   await scrubAuditLogPersonIdentifiers(db, tenantId);
 
   const BATCH_SIZE = 1000;
+
+  // ADR-019 Stage 2 criterion 13 (#1139): tenant purge removes or anonymises audit SQL text.
+  // Batched like the actor pass below, so one purge never holds row locks on every SQL-bearing
+  // row of a large tenant at once (#1190).
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+  while (true) {
+    const scrubbed = await db.execute(sql`
+      UPDATE admin_audit_log
+      SET metadata = metadata - 'sql'
+      WHERE id IN (
+        SELECT id FROM admin_audit_log
+        WHERE tenant_id = ${tenantId}::uuid
+          AND metadata ? 'sql'
+        LIMIT ${BATCH_SIZE}
+      )
+      RETURNING id
+    `);
+    if (scrubbed.length < BATCH_SIZE) {
+      break;
+    }
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
   while (true) {
     // Select the next batch of un-anonymized row IDs.

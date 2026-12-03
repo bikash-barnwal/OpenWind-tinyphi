@@ -1,8 +1,9 @@
+import { useTranslation } from "react-i18next";
 import React from "react";
 import { Button } from "@platform/ui";
 import { fetchWithAuth, API_URL } from "../../lib/api.js";
 import {
-  ACTION_LABEL,
+  actionLabel,
   groupByDay,
   relativeTime,
   shortId,
@@ -37,6 +38,7 @@ export function ActivityTimeline({
   refreshKey,
   compact = false,
 }: ActivityTimelineProps): React.ReactElement {
+  const { t } = useTranslation();
   const [entries, setEntries] = React.useState<AuditEntry[] | null>(null);
   const [hasMore, setHasMore] = React.useState(false);
   const [loadingMore, setLoadingMore] = React.useState(false);
@@ -71,7 +73,9 @@ export function ActivityTimeline({
       .catch((err: unknown) => {
         if (cancelled) return;
         setError(
-          err instanceof Error ? err.message : "Could not load activity",
+          err instanceof Error
+            ? err.message
+            : t("platformAdmin.couldNotLoadActivity"),
         );
       });
     return () => {
@@ -88,7 +92,11 @@ export function ActivityTimeline({
       setEntries((prev) => [...(prev ?? []), ...page]);
       setHasMore(page.length === PAGE_SIZE);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load activity");
+      setError(
+        err instanceof Error
+          ? err.message
+          : t("platformAdmin.couldNotLoadActivity"),
+      );
     } finally {
       setLoadingMore(false);
     }
@@ -104,7 +112,7 @@ export function ActivityTimeline({
 
   if (entries === null) {
     return (
-      <div aria-label="Loading activity">
+      <div aria-label={t("platformAdmin.loadingActivity")}>
         {[0, 1, 2].map((i) => (
           <div key={i} className="pa-skeleton" style={{ marginBottom: 12 }} />
         ))}
@@ -121,25 +129,35 @@ export function ActivityTimeline({
         <div className="pa-toolbar">
           <select
             className="pa-select"
-            aria-label="Filter activity by action"
+            aria-label={t("platformAdmin.filterActivityByAction")}
             value={filter}
             // The <option> values below are exactly ActionFilter's members.
             onChange={(e) => setFilter(e.target.value as ActionFilter)}
           >
-            <option value="all">All actions</option>
-            <option value="sandbox.created">Created</option>
-            <option value="sandbox.reset">Reset</option>
-            <option value="sandbox.deleted">Deleted</option>
-            <option value="sandbox.trial_changed">Trial extended</option>
-            <option value="sandbox.trial_ended">Trial ended</option>
+            <option value="all">{t("platformAdmin.allActions")}</option>
+            <option value="sandbox.created">
+              {t("platformAdmin.actionCreated")}
+            </option>
+            <option value="sandbox.reset">
+              {t("platformAdmin.actionReset")}
+            </option>
+            <option value="sandbox.deleted">
+              {t("platformAdmin.actionDeleted")}
+            </option>
+            <option value="sandbox.trial_changed">
+              {t("platformAdmin.actionTrialExtended")}
+            </option>
+            <option value="sandbox.trial_ended">
+              {t("platformAdmin.actionTrialEnded")}
+            </option>
           </select>
         </div>
       )}
 
       {visible.length === 0 ? (
-        <p className="pa-muted">No activity yet.</p>
+        <p className="pa-muted">{t("platformAdmin.noActivity")}</p>
       ) : (
-        groupByDay(visible).map((group) => (
+        groupByDay(t, visible).map((group) => (
           <div key={group.label}>
             <div className="pa-tl-day">{group.label}</div>
             <ul className="pa-tl-list">
@@ -163,7 +181,9 @@ export function ActivityTimeline({
           onClick={() => void loadMore()}
           disabled={loadingMore}
         >
-          {loadingMore ? "Loading…" : "Load more"}
+          {loadingMore
+            ? t("platformAdmin.loadingMore")
+            : t("platformAdmin.loadMore")}
         </Button>
       )}
     </div>
@@ -181,14 +201,16 @@ function TimelineItem({
   isCurrentUser: boolean;
   compact: boolean;
 }): React.ReactElement {
+  const { t } = useTranslation();
   const dotClass = `pa-tl-dot pa-tl-dot-${entry.action.split(".")[1] ?? "created"}`;
   const target =
-    tenantName ?? `Deleted tenant ${shortId(entry.targetTenantId)}`;
+    tenantName ??
+    t("platformAdmin.deletedTenant", { id: shortId(entry.targetTenantId) });
   return (
     <li className="pa-tl-item">
       <span className={dotClass} aria-hidden="true" />
       <div className="pa-tl-title">
-        {ACTION_LABEL[entry.action]}
+        {actionLabel(t, entry.action)}
         {!compact && (
           <>
             {" "}
@@ -197,12 +219,15 @@ function TimelineItem({
         )}
       </div>
       <div className="pa-tl-meta">
-        {isCurrentUser ? "You" : `Admin ${shortId(entry.actorSub)}`} ·{" "}
+        {isCurrentUser
+          ? t("platformAdmin.you")
+          : t("platformAdmin.adminLabel", { id: shortId(entry.actorSub) })}{" "}
+        ·{" "}
         <time
           dateTime={entry.createdAt}
           title={new Date(entry.createdAt).toLocaleString()}
         >
-          {relativeTime(entry.createdAt)}
+          {relativeTime(t, entry.createdAt)}
         </time>
       </div>
     </li>

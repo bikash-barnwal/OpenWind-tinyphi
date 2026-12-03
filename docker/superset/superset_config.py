@@ -14,6 +14,7 @@ import logging
 import json
 import os
 import re
+import traceback
 from datetime import timedelta
 
 logger = logging.getLogger(__name__)
@@ -389,6 +390,112 @@ def classify_audit_event(action, record):
     return None
 
 
+# ─── SQL literal redaction for reporting audit trail (#1139, ADR-019 criterion 11) ────
+# String and numeric literals and comment bodies are stripped from SQL text before a
+# reporting.* audit row is written, so personal data typed into SQL Lab queries is
+# never stored in the audit trail. Quoted identifiers, keywords, table and column
+# names, and statement structure remain intact. The scanner fails closed: anything it
+# cannot see the end of (a string, dollar-quote, quoted identifier or block comment)
+# is redacted to the end of the statement. Strings follow Postgres'
+# standard_conforming_strings = on (the default): a backslash escapes a quote only
+# inside E'...'.
+_DIGITS = r"\d+(?:_\d+)*"
+# Postgres identifier and dollar-quote tag characters include every character >= U+0080.
+_NON_ASCII = "\u0080-\U0010ffff"
+_DOLLAR_TAG = rf"\$(?:[A-Za-z_{_NON_ASCII}][A-Za-z0-9_{_NON_ASCII}]*)?\$"
+# A dollar-quote may open right after a digit (`1$a$ ...` is the number 1, then a quote), so
+# digits are not excluded here; an identifier such as `t1$x$` is over-redacted, which is safe.
+_NOT_AFTER_IDENT = rf"(?<![A-Za-z_${_NON_ASCII}])"
+_SQL_TOKEN_RE = re.compile(
+    rf"""
+      (?P<BLOCK_COMMENT>/\*)
+    | (?P<LINE_COMMENT>--[^\r\n]*)
+    | (?P<QUOTED_IDENT>"(?:""|[^"])*")
+    | (?P<DOLLAR_STRING>{_NOT_AFTER_IDENT}(?P<TAG>{_DOLLAR_TAG})[\s\S]*?(?P=TAG))
+    | (?P<ESCAPE_STRING>(?<![A-Za-z0-9_${_NON_ASCII}])[eE]'(?:\\[\s\S]|''|[^'\\])*')
+    | (?P<STRING_LITERAL>'(?:''|[^'])*')
+    | (?P<NUMERIC_LITERAL>(?<![\w$])(?:0[xXoObB](?:_?[0-9a-fA-F])+|(?:{_DIGITS}(?:\.(?:{_DIGITS})?)?|\.{_DIGITS})(?:[eE][+-]?{_DIGITS})?)\w*)
+    | (?P<UNTERMINATED>(?<![A-Za-z0-9_${_NON_ASCII}])[eE]'[\s\S]*|{_NOT_AFTER_IDENT}{_DOLLAR_TAG}[\s\S]*|'[\s\S]*|"[\s\S]*)
+    | (?P<OTHER>[\s\S])
+    """,
+    re.VERBOSE,
+)
+# Postgres continues a string across a newline: `E'a'<newline>'b'` is one escape string, and the
+# second piece keeps backslash-escape mode. Only whitespace and `--` comments may sit between.
+_ESCAPE_CONTINUATION_RE = re.compile(r"[ \t\f\r]*(?:--[^\n]*)?\n(?:[ \t\f\r\n]|--[^\n]*)*(?=')")
+_ESCAPE_BODY_RE = re.compile(r"'(?:\\[\s\S]|''|[^'\\])*'")
+
+
+def _block_comment_end(sql: str, start: int) -> int:
+    """Index just past the block comment that opens at `start`; len(sql) if it never closes.
+
+    Postgres nests block comments, so `/* a /* b */ c */` is one comment.
+    """
+    depth = 0
+    i = start
+    n = len(sql)
+    while i < n:
+        if sql.startswith("/*", i):
+            depth += 1
+            i += 2
+        elif sql.startswith("*/", i):
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return n
+
+
+def redact_sql_literals(sql: str) -> str:
+    """Redacts literals and comment bodies from SQL text, preserving structure and identifiers."""
+    if not sql:
+        return ""
+    pieces = []
+    pos = 0
+    n = len(sql)
+    while pos < n:
+        m = _SQL_TOKEN_RE.match(sql, pos)
+        kind = m.lastgroup
+        if kind == "BLOCK_COMMENT":
+            pos = _block_comment_end(sql, pos)
+            pieces.append("/* [REDACTED] */")
+            continue
+        pos = m.end()
+        if kind == "ESCAPE_STRING":
+            while cont := _ESCAPE_CONTINUATION_RE.match(sql, pos):
+                body = _ESCAPE_BODY_RE.match(sql, cont.end())
+                pos = body.end() if body else n
+                if not body:
+                    break
+        if kind in ("STRING_LITERAL", "ESCAPE_STRING", "DOLLAR_STRING", "UNTERMINATED"):
+            if kind == "UNTERMINATED" and m.group(0)[0] == '"':
+                pieces.append('"[REDACTED]"')
+            else:
+                pieces.append("'[REDACTED]'")
+        elif kind == "LINE_COMMENT":
+            pieces.append("-- [REDACTED]")
+        elif kind == "NUMERIC_LITERAL":
+            pieces.append("[REDACTED]")
+        else:
+            pieces.append(m.group(0))
+    return "".join(pieces)
+
+
+def compute_sql_hash(sql: str) -> str:
+    """Statement fingerprint: sha256 of the redacted, whitespace-normalised SQL.
+
+    Takes raw SQL but hashes only what redaction leaves, so statements that differ
+    only in a literal or a comment share a fingerprint and the hash cannot be used
+    to test guesses against the redacted values (#1139, ADR-019 criterion 11/13).
+    """
+    if not sql:
+        return ""
+    normalised = re.sub(r"\s+", " ", redact_sql_literals(sql)).strip()
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
+
+
 def posted_chart_body():
     """The chart-data request body as the browser sent it, or {} when there is none.
 
@@ -514,6 +621,118 @@ def chart_export_detail(record, slice_id, fmt, body=None):
     }
 
 
+class _ScrubFabSecurityLogs(logging.Filter):
+    """Keeps Flask-AppBuilder's sign-in and user-management log messages, drops the values in them.
+
+    FAB 5 logs the whole `userinfo` dict, the username, and an email address at ERROR (for example
+    "OAUTH userinfo does not have username or email %s", "Error creating a new OAuth user %s",
+    "Multiple results found for user with email %s"), and the exception from a failed `add_user`, whose
+    text includes the bound username, email and names. `SILENCE_FAB` only raises the level to ERROR,
+    so these still reach stderr, and in Stage 2 the username is the Zitadel `preferred_username`. Each
+    placeholder becomes `[REDACTED]` and any traceback is dropped, so an operator still sees which
+    step failed (#1140).
+    """
+
+    _PLACEHOLDER = re.compile(r"%[sdr]")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = self._PLACEHOLDER.sub("[REDACTED]", str(record.msg))
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        return True
+
+
+for _fab_logger in (
+    "flask_appbuilder.security.manager",
+    "flask_appbuilder.security.sqla.manager",
+):
+    logging.getLogger(_fab_logger).addFilter(_ScrubFabSecurityLogs())
+
+
+def _failure_location(exc: BaseException) -> str:
+    """` at file.py:123` for the innermost frame of `exc`, or "" when it has no traceback.
+
+    The place an error happened is what an operator needs and carries no data, unlike the exception
+    text, so it is kept when the text and the traceback are dropped.
+    """
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return ""
+    last = frames[-1]
+    return f" at {os.path.basename(last.filename)}:{last.lineno}"
+
+
+def log_error_type(message: str, exc: BaseException, *args: object) -> None:
+    """Logs an error with the exception's type, never its text or traceback.
+
+    A SQLAlchemy `DBAPIError` message includes the statement's bound parameters, and nothing in this
+    deployment sets `hide_parameters`, so a traceback written during a database error can carry a
+    subject id, a username, an email or SQL text (#1140). `message` takes `%s` placeholders for
+    `args`; the exception type and the file and line it was raised at are appended.
+    """
+    logger.error(message + " (%s%s)", *args, type(exc).__name__, _failure_location(exc))
+
+
+def log_audit_write_failure(action: str, exc: BaseException) -> None:
+    """Logs that an audit write failed, without the exception's text or traceback.
+
+    A SQLAlchemy `DBAPIError` message includes the statement's bound parameters, and nothing in this
+    deployment sets `hide_parameters`. The parameters here are the audit row's `meta` JSON, whose
+    `sql` field holds the user's SQL Lab query, so logging the exception would write query text to
+    stderr during a brief database outage (#1140). The exception type is enough to triage.
+    """
+    logger.error(
+        "failed to record '%s' in the platform audit store (%s)",
+        action,
+        type(exc).__name__,
+    )
+
+
+def build_reporting_audit_payload(action, record, kwargs=None, user=None, lookup_sql_fn=None):
+    """The `metadata` of one audit row. No database access of its own."""
+    record = record if isinstance(record, dict) else {}
+    kwargs = kwargs if isinstance(kwargs, dict) else {}
+    sql = record.get("sql")
+    withheld = False
+    if not sql and record.get("client_id") and lookup_sql_fn is not None:
+        found = lookup_sql_fn(record.get("client_id"), user)
+        if found is None:
+            sql, withheld = "", True
+        else:
+            sql = found
+    raw_sql = str(sql or "")
+    redacted_sql = redact_sql_literals(raw_sql) if raw_sql else ""
+    payload = {
+        "action": action,
+        # SQL Lab: the query text is the point of the record, "who
+        # exported what", not just "who exported". Truncated so one
+        # pathological query cannot bloat the audit table. Literals are
+        # redacted before storage (#1139, ADR-019 criterion 11). Never taken
+        # from a query the caller does not own (see _lookup_export_sql).
+        "sql": str(redacted_sql)[:4000],
+        "database_id": record.get("database_id") or kwargs.get("database_id"),
+        "schema": record.get("schema"),
+        "client_id": record.get("client_id"),
+        "slice_id": kwargs.get("slice_id"),
+        "duration_ms": kwargs.get("duration_ms"),
+    }
+    if raw_sql:
+        payload["sql_hash"] = compute_sql_hash(raw_sql)
+    if withheld:
+        payload["sql_withheld"] = True
+    if action == "reporting.exported" and not record.get("client_id"):
+        # A chart export: say which chart and dataset, since it has no SQL.
+        payload["export"] = chart_export_detail(
+            record,
+            kwargs.get("slice_id"),
+            # POST shapes carry `result_format`; the GET carries `format`; the
+            # real button's logged record carries neither, so ask the request.
+            record.get("result_format") or record.get("format") or requested_result_format(),
+        )
+    return payload
+
+
 _PRINCIPAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,255}$")
 
 _TENANT_ID_RE = re.compile(
@@ -548,12 +767,12 @@ def _session_user():
         if not getattr(user, "is_authenticated", False):
             return None
         return user
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         # Still fails closed (no user, so no tenant is stamped), but logged, so an
         # unexpected error here is not mistaken for "this user has no tenant".
-        logger.warning(
+        log_error_type(
             "could not resolve the Superset user for this request; failing closed",
-            exc_info=True,
+            exc,
         )
         return None
 
@@ -590,6 +809,21 @@ def _tenant_from_user_roles():
             )
         return None
     return found[0]
+
+
+def _carries_tenant_role(user):
+    """Whether the account holds any `tenant:` role, valid or not.
+
+    Any such role, even a malformed one or two of them, means the account is
+    bound to a tenant at login, so its tenant must come from that binding
+    alone. A lookup that fails counts as bound: that only ever narrows.
+    """
+    try:
+        return any(
+            r.name.startswith("tenant:") for r in getattr(user, "roles", []) or []
+        )
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _own_rows_subject():
@@ -668,9 +902,21 @@ def DB_CONNECTION_MUTATOR(  # noqa: N802  (name fixed by Superset's config contr
     source,
 ):
     """Stamp the caller's tenant onto the connection, so platform RLS applies."""
-    tenant_id = str(username) if username else ""
+    # The username is the tenant only on the embedded path, where it is the
+    # guest pass the API minted. For a signed-in Stage 2 user Superset passes
+    # their own login name here, which comes from Zitadel and can be anything,
+    # including another tenant's id: trusting it stamped that tenant, with a
+    # valid binding signature (ST17 T8). A signed-in user's tenant comes only
+    # from the `tenant:` role bound at login, below.
+    signed_in = _session_user()
+    bound_by_role = False
+    if signed_in is not None and not getattr(signed_in, "is_guest_user", False):
+        tenant_id = ""
+        bound_by_role = _carries_tenant_role(signed_in)
+    else:
+        tenant_id = str(username) if username else ""
 
-    if not _TENANT_ID_RE.match(tenant_id):
+    if not _TENANT_ID_RE.match(tenant_id) and not bound_by_role:
         # Not every query arrives carrying the viewer's identity. Superset runs
         # a dashboard-level query — a native filter loading its dropdown values
         # — as the *dashboard owner* rather than the guest, so `username` here
@@ -684,6 +930,11 @@ def DB_CONNECTION_MUTATOR(  # noqa: N802  (name fixed by Superset's config contr
         # the token's signature against GUEST_TOKEN_JWT_SECRET before returning
         # anything, so a forged or edited token yields nothing rather than a
         # tenant of the caller's choosing.
+        #
+        # Skipped for a signed-in user bound to a tenant: the header is the
+        # caller's to set, so an analyst of tenant A sending a pass minted for
+        # tenant B would otherwise be stamped B and could write any SQL against
+        # B's rows. Their tenant is their role, below, and nothing else.
         tenant_id = _tenant_from_guest_token(security_manager) or ""
 
     if not _TENANT_ID_RE.match(tenant_id):
@@ -706,9 +957,8 @@ def DB_CONNECTION_MUTATOR(  # noqa: N802  (name fixed by Superset's config contr
             # so a genuinely unidentified data query stands out instead of
             # being buried in routine noise.
             logger.info(
-                "reporting connection for '%s' carries no tenant — app.tenant_id "
+                "reporting connection carries no tenant — app.tenant_id "
                 "left unset, so RLS returns no rows",
-                username,
             )
         return sqlalchemy_url, params
 
@@ -1128,6 +1378,14 @@ if _OAUTH_CLIENT_ID:
             if provider != "zitadel":
                 return {}
             me = self.appbuilder.sm.oauth_remotes[provider].get("oidc/v1/userinfo")
+            # A token Zitadel refuses (forged, edited or expired) yields no
+            # identity at all. Its error body must not be read as claims: login
+            # then failed only because Flask-AppBuilder happens to refuse an
+            # empty username, not because this code refused it.
+            if getattr(me, "status_code", None) != 200:
+                logger.warning("userinfo refused with status %s; login denied",
+                               getattr(me, "status_code", None))
+                return {}
             data = me.json()
             # Zitadel namespaces both claims; neither has a short alias, so the
             # full URNs are the contract here.
@@ -1137,9 +1395,11 @@ if _OAUTH_CLIENT_ID:
             # recoverable after the fact. A missing org claim usually means the
             # resourceowner scope was not requested or not granted.
             if not org_id:
+                # The opaque subject id, never `preferred_username`: that is usually a
+                # login name or an email address, and these lines are never erased.
                 logger.warning(
-                    "userinfo for '%s' carried no org claim; claims present: %s",
-                    data.get("preferred_username"),
+                    "userinfo for subject '%s' carried no org claim; claims present: %s",
+                    data.get("sub"),
                     sorted(data.keys()),
                 )
             roles = list(
@@ -1187,8 +1447,8 @@ if _OAUTH_CLIENT_ID:
                             {"org": org_id},
                         ).fetchone()
                 return str(row[0]) if row and row[0] else None
-            except Exception:  # noqa: BLE001
-                logger.exception("tenant lookup failed for org %s", org_id)
+            except Exception as exc:  # noqa: BLE001
+                log_error_type("tenant lookup failed for org %s", exc, org_id)
                 return None
 
         def auth_user_oauth(self, userinfo):
@@ -1266,8 +1526,8 @@ if _OAUTH_CLIENT_ID:
                 user.roles.append(role)
             else:
                 logger.warning(
-                    "login for '%s' resolved to no tenant — session will see no rows",
-                    userinfo.get("username"),
+                    "login for subject '%s' resolved to no tenant — session will see no rows",
+                    userinfo.get("subject_id"),
                 )
 
             # Superset's own session, not the security manager's: FAB moved
@@ -1324,10 +1584,8 @@ if _OAUTH_CLIENT_ID:
                 return
             try:
                 self._append_platform_audit(mapped, record, kwargs)
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "failed to record '%s' in the platform audit store", mapped
-                )
+            except Exception as exc:  # noqa: BLE001
+                log_audit_write_failure(mapped, exc)
 
         def _lookup_export_sql(self, client_id, user):
             """The SQL behind an SQL Lab export, which the request does not carry.
@@ -1336,57 +1594,44 @@ if _OAUTH_CLIENT_ID:
             the caller, and Superset's export checks access to the database, not
             who owns the query, so a forged id naming another tenant's query
             would otherwise copy that tenant's SQL into this tenant's audit row.
-            Returns None when there is no such query *of theirs*; the caller
-            records that nothing was withheld silently.
+            Returns None when there is no such query *of theirs*, or when the
+            lookup fails or runs past its time limit (#813); the caller records
+            that nothing was withheld silently.
+
+            Runs on its own short connection, not Superset's request session: a
+            time limit set on that session would apply to the rest of the
+            request, and a timeout would leave the session unusable.
             """
             uid = getattr(user, "id", None)
             if not client_id or uid is None:
                 return None
+            from sqlalchemy import text as _text
             from superset import db as _db
-            from superset.models.sql_lab import Query
 
-            query = (
-                _db.session.query(Query)
-                .filter_by(client_id=client_id, user_id=uid)
-                .first()
-            )
-            return None if query is None else (query.sql or "")
+            try:
+                with _db.engine.connect() as conn, conn.begin():
+                    if conn.dialect.name == "postgresql":
+                        # LOCAL: ends with this transaction, so the pooled
+                        # connection goes back without the limit.
+                        conn.execute(_text("SET LOCAL statement_timeout = '2s'"))
+                    row = conn.execute(
+                        _text(
+                            "SELECT sql FROM query"
+                            " WHERE client_id = :client_id AND user_id = :user_id"
+                            " LIMIT 1"
+                        ),
+                        {"client_id": client_id, "user_id": uid},
+                    ).first()
+            except Exception:  # noqa: BLE001
+                logger.warning("export SQL lookup failed or timed out; SQL withheld")
+                return None
+            return None if row is None else (row.sql or "")
 
         def build_audit_payload(self, action, record, kwargs, user):
             """The `metadata` of one audit row. No database access of its own."""
-            sql = record.get("sql")
-            withheld = False
-            if not sql and record.get("client_id"):
-                found = self._lookup_export_sql(record.get("client_id"), user)
-                if found is None:
-                    sql, withheld = "", True
-                else:
-                    sql = found
-            payload = {
-                "action": action,
-                # SQL Lab: the query text is the point of the record, "who
-                # exported what", not just "who exported". Truncated so one
-                # pathological query cannot bloat the audit table. Never taken
-                # from a query the caller does not own (see _lookup_export_sql).
-                "sql": str(sql or "")[:4000],
-                "database_id": record.get("database_id") or kwargs.get("database_id"),
-                "schema": record.get("schema"),
-                "client_id": record.get("client_id"),
-                "slice_id": kwargs.get("slice_id"),
-                "duration_ms": kwargs.get("duration_ms"),
-            }
-            if withheld:
-                payload["sql_withheld"] = True
-            if action == "reporting.exported" and not record.get("client_id"):
-                # A chart export: say which chart and dataset, since it has no SQL.
-                payload["export"] = chart_export_detail(
-                    record,
-                    kwargs.get("slice_id"),
-                    # POST shapes carry `result_format`; the GET carries `format`; the
-                    # real button's logged record carries neither, so ask the request.
-                    record.get("result_format") or record.get("format") or requested_result_format(),
-                )
-            return payload
+            return build_reporting_audit_payload(
+                action, record, kwargs, user, lookup_sql_fn=self._lookup_export_sql
+            )
 
         def _append_platform_audit(self, action, record, kwargs):
             from sqlalchemy import text as _text
@@ -1414,6 +1659,10 @@ if _OAUTH_CLIENT_ID:
             )
             if database is None:
                 return
+            # The readable name beside the id (#812), only when the id is this
+            # database's: never a guess about another one.
+            if payload.get("database_id") == database.id:
+                payload["database_name"] = database.database_name
             with database.get_sqla_engine() as engine:
                 with engine.begin() as conn:
                     conn.execute(
@@ -1430,3 +1679,614 @@ if _OAUTH_CLIENT_ID:
                     )
 
     EVENT_LOGGER = PlatformAuditEventLogger()
+
+
+# ── Erasure of a user's or a tenant's personal data (#728) ───────────────────
+#
+# Superset keeps its own database, which the platform's erasure never reaches:
+# a user erased from OpenWind kept their queries, saved queries, activity log,
+# name and an active account here. This erases them, as decided in
+# docs/specs/superset-gdpr-erasure.md (§I "What erase does in Superset").
+#
+# Users are matched only by their subject and tenant roles, never by a name: a
+# username or email can collide, a role set at login from verified claims
+# cannot. Admin and the service account are never erased.
+#
+# Each `ab_user` reference is classified once below. ERASURE_HANDLED is what
+# erase removes; ERASURE_EXEMPT is what it keeps and why. The coverage test
+# fails if Superset grows a reference that is in neither.
+
+ERASURE_OWNED = (  # the user's own data: deleted
+    ("tab_state", "user_id"),  # first: it points at query and saved_query
+    ("query", "user_id"),
+    ("saved_query", "user_id"),
+    ("logs", "user_id"),
+    ("favstar", "user_id"),
+    ("user_attribute", "user_id"),
+    ("user_favorite_tag", "user_id"),
+    ("tasks", "user_id"),
+    ("database_user_oauth2_tokens", "user_id"),
+)
+ERASURE_LINKS = (  # the user's links to shared objects: deleted, the objects stay
+    ("ab_user_group", "user_id"),
+    ("dashboard_user", "user_id"),
+    ("slice_user", "user_id"),
+    ("sqlatable_user", "user_id"),
+    ("report_schedule_user", "user_id"),
+    ("task_subscribers", "user_id"),
+    ("ab_user_role", "user_id"),  # last: matching reads it until the end
+)
+ERASURE_HANDLED = {
+    **{f"{t}.{c}": "delete" for t, c in ERASURE_OWNED + ERASURE_LINKS},
+    # Only the user's cached filter state and Explore form data; shared
+    # permalinks (other resources) are kept so links others hold keep working.
+    "key_value.created_by_fk": "delete (superset_metastore_cache rows only)",
+    "key_value.changed_by_fk": "delete (superset_metastore_cache rows only)",
+}
+# Author pointers (`created_by_fk`, `changed_by_fk`, `last_saved_by_fk`) on
+# shared objects are kept: they point at the anonymised row, so name no one.
+ERASURE_EXEMPT_COLUMNS = {
+    "created_by_fk": "author pointer to the anonymised user",
+    "changed_by_fk": "author pointer to the anonymised user",
+    "last_saved_by_fk": "author pointer to the anonymised user",
+}
+ERASURE_PROTECTED_ROLES = ("Admin", "ReportingServiceAccount")
+ERASURE_CALLER_ROLE = "ReportingServiceAccount"
+_ERASURE_BATCH = 5000
+_ERASURE_BUDGET_SECONDS = 20
+def parse_erasure_rate_limit(raw_val):
+    """Parse SUPERSET_ERASURE_RATE_LIMIT; only explicit off keywords disable limiting."""
+    if isinstance(raw_val, str) and raw_val.strip().lower() in (
+        "off",
+        "none",
+        "disable",
+        "disabled",
+    ):
+        logger.warning(
+            "SUPERSET_ERASURE_RATE_LIMIT is %r: erasure rate limiting is disabled (off)",
+            raw_val,
+        )
+        return 0
+    try:
+        if isinstance(raw_val, bool):
+            raise TypeError("boolean is not a valid rate limit")
+        parsed = int(raw_val)
+        if parsed <= 0:
+            logger.warning(
+                "SUPERSET_ERASURE_RATE_LIMIT %r is <= 0; defaulting to 10 (use 'off' to disable)",
+                raw_val,
+            )
+            return 10
+        return parsed
+    except (ValueError, TypeError):
+        logger.warning(
+            "Invalid SUPERSET_ERASURE_RATE_LIMIT %r; defaulting to 10", raw_val
+        )
+        return 10
+
+
+def parse_erasure_rate_window_seconds(raw_val):
+    """Parse SUPERSET_ERASURE_RATE_WINDOW_SECONDS, clamping values <= 0 to 1."""
+    try:
+        if isinstance(raw_val, bool):
+            raise TypeError("boolean is not a valid window")
+        parsed = int(raw_val)
+        if parsed <= 0:
+            logger.warning(
+                "SUPERSET_ERASURE_RATE_WINDOW_SECONDS %r is <= 0; clamped to 1", raw_val
+            )
+            return 1
+        return parsed
+    except (ValueError, TypeError):
+        logger.warning(
+            "Invalid SUPERSET_ERASURE_RATE_WINDOW_SECONDS %r; defaulting to 60", raw_val
+        )
+        return 60
+
+
+ERASURE_RATE_LIMIT = parse_erasure_rate_limit(
+    os.environ.get("SUPERSET_ERASURE_RATE_LIMIT", "10")
+)
+ERASURE_RATE_WINDOW_SECONDS = parse_erasure_rate_window_seconds(
+    os.environ.get("SUPERSET_ERASURE_RATE_WINDOW_SECONDS", "60")
+)
+
+
+def _erasure_targets(conn, tenant_id, subject):
+    """The Superset users to erase, and how many were held back.
+
+    Returns `(ids, held)`. A whole-tenant erase takes every holder of the tenant
+    role and holds nobody back. A per-user erase takes the subject's account
+    when it holds this tenant's role, or no tenant role at all (a login that
+    resolved to no tenant: it belongs to no other tenant, and the platform
+    deletes the person's login with the erasure). An account of the subject now
+    bound to another tenant only is not erased, since that would remove the
+    person's records there; it is counted in `held` so the erasure is not
+    reported as complete in silence.
+    """
+    from sqlalchemy import text as _text
+
+    tenant_role = f"tenant:{tenant_id}"
+    held = []
+    if subject is None:
+        ids = [
+            row[0]
+            for row in conn.execute(
+                _text(
+                    "SELECT ur.user_id FROM ab_user_role ur JOIN ab_role r ON r.id = ur.role_id"
+                    " WHERE r.name = :tenant_role"
+                ),
+                {"tenant_role": tenant_role},
+            )
+        ]
+    else:
+        # `owsub:` is on every login since #799; `owuser:` carries the same
+        # subject for non-staff who have not logged in since.
+        rows = conn.execute(
+            _text(
+                "WITH subject_users AS ("
+                "  SELECT DISTINCT ur.user_id FROM ab_user_role ur"
+                "  JOIN ab_role r ON r.id = ur.role_id WHERE r.name IN (:owsub, :owuser))"
+                " SELECT s.user_id,"
+                "  bool_or(r.name = :tenant_role) AS in_tenant,"
+                "  bool_or(r.name LIKE 'tenant:%') AS any_tenant"
+                " FROM subject_users s"
+                " JOIN ab_user_role ur ON ur.user_id = s.user_id"
+                " JOIN ab_role r ON r.id = ur.role_id"
+                " GROUP BY s.user_id"
+            ),
+            {
+                "owsub": f"owsub:{subject}",
+                "owuser": f"owuser:{subject}",
+                "tenant_role": tenant_role,
+            },
+        ).all()
+        ids = [uid for uid, in_tenant, any_tenant in rows if in_tenant or not any_tenant]
+        held = [uid for uid, in_tenant, any_tenant in rows if not in_tenant and any_tenant]
+    if not ids and not held:
+        return [], 0
+    protected = {
+        row[0]
+        for row in conn.execute(
+            _text(
+                "SELECT ur.user_id FROM ab_user_role ur JOIN ab_role r ON r.id = ur.role_id"
+                " WHERE ur.user_id = ANY(:ids) AND r.name = ANY(:protected)"
+            ),
+            {"ids": ids + held, "protected": list(ERASURE_PROTECTED_ROLES)},
+        )
+    }
+    return sorted(set(ids) - protected), len(set(held) - protected)
+
+
+def erase_superset_data(engine, tenant_id, subject=None, *, budget_seconds=None, batch=None):
+    """Erase one user (`subject`) or every user of a tenant from Superset's database.
+
+    Bounded work per call: rows are deleted in batches, each committed, until the
+    time budget is spent; the result then says `more` and the caller calls again.
+    The user rows are anonymised and blocked only by the call that finishes, so
+    an interrupted erasure is always picked up again by the same match. A second
+    run after a finished one matches nobody and succeeds. Counts only, no names.
+    """
+    import time as _time
+
+    from sqlalchemy import text as _text
+
+    if not _TENANT_ID_RE.match(tenant_id or ""):
+        raise ValueError("tenant id is not a uuid")
+    if subject is not None and not (isinstance(subject, str) and _PRINCIPAL_ID_RE.match(subject)):
+        raise ValueError("subject is not a valid principal id")
+    budget = _ERASURE_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+    size = _ERASURE_BATCH if batch is None else batch
+    started = _time.monotonic()
+    deleted = 0
+
+    with engine.connect() as conn:
+        ids, held = _erasure_targets(conn, tenant_id, subject)
+        if not ids:
+            if held:
+                logger.warning(
+                    "superset erasure: tenant=%s held=%d (account bound to another tenant)",
+                    tenant_id, held,
+                )
+            return {"matchedUsers": 0, "heldUsers": held, "deletedRows": 0, "more": False}
+
+        steps = [
+            (t, f"{c} = ANY(:ids)") for t, c in ERASURE_OWNED + ERASURE_LINKS[:-1]
+        ] + [(
+            "key_value",
+            "resource = 'superset_metastore_cache'"
+            " AND (created_by_fk = ANY(:ids) OR changed_by_fk = ANY(:ids))",
+        )]
+        worked = False
+        for table, where in steps:
+            while True:
+                # Checked only once a batch has deleted something, so every call
+                # makes progress however small the budget (a call restarts at the
+                # first table, and finding an emptied table is not progress).
+                if worked and _time.monotonic() - started > budget:
+                    return {"matchedUsers": len(ids), "heldUsers": held,
+                            "deletedRows": deleted, "more": True}
+                with conn.begin():
+                    conn.execute(_text("SET LOCAL statement_timeout = '10s'"))
+                    n = conn.execute(
+                        _text(
+                            f"DELETE FROM {table} WHERE ctid IN"  # noqa: S608 (names are constants above)
+                            f" (SELECT ctid FROM {table} WHERE {where} LIMIT :n)"
+                        ),
+                        {"ids": ids, "n": size},
+                    ).rowcount
+                deleted += n
+                worked = worked or n > 0
+                if n < size:
+                    break
+
+        # Finishing call: the per-user roles, the links, then the user rows.
+        with conn.begin():
+            conn.execute(_text("SET LOCAL statement_timeout = '10s'"))
+            role_names = [
+                row[0]
+                for row in conn.execute(
+                    _text(
+                        "SELECT DISTINCT r.name FROM ab_role r JOIN ab_user_role ur"
+                        " ON ur.role_id = r.id WHERE ur.user_id = ANY(:ids)"
+                        " AND (r.name LIKE 'owsub:%' OR r.name LIKE 'owuser:%'"
+                        "      OR (:whole_tenant AND r.name = :tenant_role))"
+                    ),
+                    {
+                        "ids": ids,
+                        "whole_tenant": subject is None,
+                        "tenant_role": f"tenant:{tenant_id}",
+                    },
+                )
+            ]
+            deleted += conn.execute(
+                _text("DELETE FROM ab_user_role WHERE user_id = ANY(:ids)"), {"ids": ids}
+            ).rowcount
+            if role_names:
+                # Only roles nobody outside this erasure still holds: a per-subject
+                # role is one user's, but a tenant role can still be held by a
+                # protected account. rls_filter_roles has a NO ACTION key to
+                # ab_role, so its rows for those roles go first.
+                unheld = (
+                    "SELECT id FROM ab_role WHERE name = ANY(:names) AND NOT EXISTS"
+                    " (SELECT 1 FROM ab_user_role ur WHERE ur.role_id = ab_role.id)"
+                )
+                conn.execute(
+                    _text(f"DELETE FROM rls_filter_roles WHERE role_id IN ({unheld})"),
+                    {"names": role_names},
+                )
+                conn.execute(
+                    _text(f"DELETE FROM ab_role WHERE id IN ({unheld})"),
+                    {"names": role_names},
+                )
+            # Unique placeholders: username and email are both unique here.
+            conn.execute(
+                _text(
+                    "UPDATE ab_user SET username = 'erased-' || id,"
+                    " email = 'erased-' || id || '@erased.invalid',"
+                    " first_name = 'erased', last_name = '-', password = NULL,"
+                    " active = false, changed_on = now()"
+                    " WHERE id = ANY(:ids)"
+                ),
+                {"ids": ids},
+            )
+    (logger.warning if held else logger.info)(
+        "superset erasure: tenant=%s subject=%s users=%d held=%d rows=%d",
+        tenant_id, "yes" if subject else "whole-tenant", len(ids), held, deleted,
+    )
+    return {"matchedUsers": len(ids), "heldUsers": held, "deletedRows": deleted, "more": False}
+
+
+def flush_superset_cache(redis_url=None):
+    """Remove every key under Superset's two cache prefixes, in its own Redis db only.
+
+    The keys are opaque hashes, not namespaced by user or tenant, so an erasure
+    clears every tenant's cached results; the cost is a re-query.
+    """
+    import redis as _redis
+
+    client = _redis.Redis.from_url(redis_url or _REDIS_URL)
+    removed = 0
+    for prefix in ("superset_", "superset_data_"):
+        batch = []
+        for key in client.scan_iter(match=f"{prefix}*", count=1000):
+            batch.append(key)
+            if len(batch) >= 1000:
+                removed += client.unlink(*batch)
+                batch = []
+        if batch:
+            removed += client.unlink(*batch)
+    return removed
+
+
+_erasure_redis_client = None
+_last_fail_open_warning = 0.0
+
+
+_ERASURE_RATE_LIMIT_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window_start = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local window_seconds = tonumber(ARGV[4])
+local member = ARGV[5]
+local ttl = tonumber(ARGV[6])
+
+redis.call('ZREMRANGEBYSCORE', key, 0, window_start)
+local count = redis.call('ZCARD', key)
+local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+local oldest_ts = now
+if oldest and #oldest >= 2 then
+    oldest_ts = tonumber(oldest[2])
+end
+local reset_at = math.floor(oldest_ts + window_seconds)
+
+if count < limit then
+    redis.call('ZADD', key, now, member)
+    redis.call('EXPIRE', key, ttl)
+    local remaining = limit - count - 1
+    return {1, remaining, reset_at}
+else
+    return {0, 0, reset_at}
+end
+"""
+
+
+def _get_erasure_redis_client():
+    global _erasure_redis_client
+    if _erasure_redis_client is None:
+        import redis as _redis
+
+        _erasure_redis_client = _redis.Redis.from_url(_REDIS_URL, socket_timeout=1.0)
+    return _erasure_redis_client
+
+
+def _log_fail_open_warning(exc):
+    global _last_fail_open_warning
+    import time
+
+    now = time.time()
+    if now - _last_fail_open_warning >= 60.0:
+        _last_fail_open_warning = now
+        logger.warning(
+            "superset erasure rate limit check failed (failing open): %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+
+
+def check_erasure_rate_limit(
+    redis_client=None,
+    caller_id="service_account",
+    limit=None,
+    window_seconds=None,
+):
+    """Sliding-window rate limiter for erasure endpoints (#1081, ADR-019 criterion 18).
+
+    Uses a Redis sorted set under `rl:erasure:<caller_id>` outside Superset's cache
+    prefixes (`superset_*`), ensuring cache flushes never clear rate-limit state.
+    Only allowed requests are recorded; rejected requests do not consume window quota.
+    Fails open if Redis is down or times out so a Redis glitch never halts GDPR erasures.
+    Returns (allowed: bool, remaining: int | None, reset_at: int | None).
+    """
+    import time
+
+    limit = ERASURE_RATE_LIMIT if limit is None else limit
+    window_seconds = (
+        ERASURE_RATE_WINDOW_SECONDS if window_seconds is None else window_seconds
+    )
+
+    if limit <= 0:
+        return True, None, None
+
+    now = time.time()
+
+    try:
+        import re
+        import uuid
+
+        safe_caller_id = (
+            re.sub(r"[^a-zA-Z0-9_.-]", "_", str(caller_id))[:64] or "service_account"
+        )
+
+        if redis_client is None:
+            redis_client = _get_erasure_redis_client()
+
+        window_start = now - window_seconds
+        key = f"rl:erasure:{safe_caller_id}"
+        member = f"{now:.6f}:{time.time_ns()}:{uuid.uuid4().hex[:8]}"
+
+        res = redis_client.eval(
+            _ERASURE_RATE_LIMIT_LUA,
+            1,
+            key,
+            str(now),
+            str(window_start),
+            str(limit),
+            str(window_seconds),
+            member,
+            str(window_seconds * 2),
+        )
+        return bool(res[0]), int(res[1]), int(res[2])
+    except Exception as exc:  # noqa: BLE001
+        _log_fail_open_warning(exc)
+        return True, None, None
+
+
+def _erasure_blueprint():
+    """POST /openwind/erasure/{user,tenant,cache} and GET /status, for the service account only.
+
+    The caller logs in as the service account and sends its access token plus
+    a CSRF token and session cookie, as `superset-client.ts` already does. The
+    role is checked, not the username: this container is not told the service
+    account's name. Any other caller, Admin included, gets 403.
+    """
+    from flask import Blueprint, jsonify, request
+
+    bp = Blueprint("openwind_erasure", __name__, url_prefix="/openwind/erasure")
+
+    def _caller_may_erase():
+        from flask_jwt_extended import current_user, verify_jwt_in_request
+
+        try:
+            verify_jwt_in_request()
+        except Exception:  # noqa: BLE001
+            return None
+        user = current_user
+        if user is None or not getattr(user, "is_active", False):
+            return None
+        return any(r.name == ERASURE_CALLER_ROLE for r in user.roles)
+
+    def _check_rate_limit(route_path):
+        import time
+        from flask_jwt_extended import current_user
+
+        caller_id = getattr(current_user, "username", None) or str(
+            getattr(current_user, "id", "service_account")
+        )
+        allowed, remaining, reset_at = check_erasure_rate_limit(caller_id=caller_id)
+        if not allowed:
+            retry_after = max(1, (reset_at or int(time.time() + 60)) - int(time.time()))
+            logger.warning(
+                "superset erasure rate limit exceeded: caller=%s route=%s retry_after=%d",
+                caller_id,
+                route_path,
+                retry_after,
+            )
+            resp = jsonify({"message": "too many requests"})
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(retry_after)
+            resp.headers["X-RateLimit-Limit"] = str(ERASURE_RATE_LIMIT)
+            resp.headers["X-RateLimit-Remaining"] = "0"
+            if reset_at is not None:
+                resp.headers["X-RateLimit-Reset"] = str(reset_at)
+            return resp, None, None
+        return None, remaining, reset_at
+
+    def _run(subject_required):
+        allowed = _caller_may_erase()
+        if allowed is None:
+            return jsonify({"message": "unauthorized"}), 401
+        if not allowed:
+            return jsonify({"message": "forbidden"}), 403
+
+        err_resp, remaining, reset_at = _check_rate_limit(request.path)
+        if err_resp is not None:
+            return err_resp
+
+        body = request.get_json(silent=True) or {}
+        tenant_id = str(body.get("tenantId") or "")
+        subject = body.get("subject") if subject_required else None
+        if subject_required and not (isinstance(subject, str) and subject):
+            return jsonify({"message": "subject is required"}), 400
+        from superset import db as _db
+
+        try:
+            result = erase_superset_data(_db.engine, tenant_id, subject)
+        except ValueError as err:
+            return jsonify({"message": str(err)}), 400
+        except Exception as exc:  # noqa: BLE001
+            # The tenant id and whether a subject was named, never the subject id, and the
+            # exception's type only: its text carries the bound `owsub:<subject>` parameter.
+            # The caller retries; the operator needs to know which erasure is failing.
+            log_error_type(
+                "superset erasure failed: tenant=%s subject=%s",
+                exc,
+                tenant_id,
+                "yes" if subject else "whole-tenant",
+            )
+            return jsonify({"message": "erasure failed"}), 500
+        # Flushed once, by the finishing call, and only when someone was erased:
+        # the flush clears every tenant's cached results.
+        done = result["matchedUsers"] and not result["more"]
+        result["cacheKeysRemoved"] = flush_superset_cache() if done else 0
+        resp = jsonify(result)
+        if remaining is not None and reset_at is not None:
+            resp.headers["X-RateLimit-Limit"] = str(ERASURE_RATE_LIMIT)
+            resp.headers["X-RateLimit-Remaining"] = str(remaining)
+            resp.headers["X-RateLimit-Reset"] = str(reset_at)
+        return resp, 200
+
+    @bp.route("/user", methods=["POST"])
+    def erase_user():
+        return _run(subject_required=True)
+
+    @bp.route("/tenant", methods=["POST"])
+    def erase_tenant():
+        return _run(subject_required=False)
+
+    @bp.route("/cache", methods=["POST"])
+    def erase_cache():
+        allowed = _caller_may_erase()
+        if allowed is None:
+            return jsonify({"message": "unauthorized"}), 401
+        if not allowed:
+            return jsonify({"message": "forbidden"}), 403
+
+        err_resp, remaining, reset_at = _check_rate_limit(request.path)
+        if err_resp is not None:
+            return err_resp
+
+        resp = jsonify({"cacheKeysRemoved": flush_superset_cache()})
+        if remaining is not None and reset_at is not None:
+            resp.headers["X-RateLimit-Limit"] = str(ERASURE_RATE_LIMIT)
+            resp.headers["X-RateLimit-Remaining"] = str(remaining)
+            resp.headers["X-RateLimit-Reset"] = str(reset_at)
+        return resp, 200
+
+
+    @bp.route("/status", methods=["GET"])
+    def erasure_status():
+        """What the worker's self-check compares with its own configuration (#1137).
+
+        Superset is the source of truth for "Stage 2 is on": it decides from
+        its own SUPERSET_OAUTH_CLIENT_ID. Booleans and a version string only,
+        no data, and the same service-account-only check as the erase routes.
+        """
+        allowed = _caller_may_erase()
+        if allowed is None:
+            return jsonify({"message": "unauthorized"}), 401
+        if not allowed:
+            return jsonify({"message": "forbidden"}), 403
+        try:
+            from importlib.metadata import version as _version
+
+            superset_version = _version("apache-superset")
+        except Exception:  # noqa: BLE001
+            superset_version = "unknown"
+        return jsonify({
+            "stage2": bool(_OAUTH_CLIENT_ID),
+            "erasure": True,
+            "owsubMarker": True,
+            "version": superset_version,
+        }), 200
+
+    return bp
+
+
+def _register_erasure_command(app):
+    """`superset openwind-erase --tenant <uuid> [--subject <id>]`: the operator
+    fallback for a job that keeps failing. Runs until finished."""
+    import click
+
+    @app.cli.command("openwind-erase")
+    @click.option("--tenant", "tenant_id", required=True)
+    @click.option("--subject", default=None)
+    def openwind_erase(tenant_id, subject):
+        from superset import db as _db
+
+        total = {"matchedUsers": 0, "heldUsers": 0, "deletedRows": 0}
+        while True:
+            result = erase_superset_data(_db.engine, tenant_id, subject)
+            total["matchedUsers"] = max(total["matchedUsers"], result["matchedUsers"])
+            total["heldUsers"] = max(total["heldUsers"], result["heldUsers"])
+            total["deletedRows"] += result["deletedRows"]
+            if not result["more"]:
+                break
+        total["cacheKeysRemoved"] = flush_superset_cache()
+        click.echo(json.dumps(total))
+
+
+def FLASK_APP_MUTATOR(app):  # noqa: N802  (name fixed by Superset's config contract)
+    app.register_blueprint(_erasure_blueprint())
+    _register_erasure_command(app)

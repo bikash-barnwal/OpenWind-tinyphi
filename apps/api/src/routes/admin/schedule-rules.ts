@@ -37,8 +37,10 @@ import {
 } from "@platform/db";
 import type { DbOrTx } from "@platform/db";
 import { writeAuditEntry } from "@platform/audit";
+import { env } from "@platform/config";
 import {
   validateCronExpr,
+  assertMinFireInterval,
   computeNextFireAt,
   getNextFires,
   describeCronExpr,
@@ -46,6 +48,7 @@ import {
   TemplateSchema,
   validateScheduleRuleRefs,
   InvalidCronExpressionError,
+  CronIntervalTooShortError,
 } from "@platform/scheduler";
 import { logger } from "@platform/logger";
 import { ensureTenantMembers } from "../../lib/ensure-user-refs.js";
@@ -56,12 +59,12 @@ const router = new Hono<Vars>();
 
 router.use("*", requireAuth(db));
 
-const RuleIdParamSchema = z.object({ id: z.string().uuid() });
+const RuleIdParamSchema = z.object({ id: z.guid() });
 
 const ListRulesQuerySchema = z.object({
   status: z.enum(["active", "paused", "archived"]).optional(),
   includeDeleted: z.coerce.boolean().default(false),
-  cursor: z.string().uuid().optional(),
+  cursor: z.guid().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
@@ -79,14 +82,11 @@ const CreateRuleSchema = z.object({
   // type its own workflowId belongs to -- same as manual creation via
   // record-create.tsx, which is not restricted to "ticket" either
   // (docs/specs/schedule-rules-mandate-fields.md R7, 2026-09-22 direction
-  // change: team-assignment via the on-call cascade still only resolves for
-  // the "ticket" entity type specifically -- that's the existing
-  // resolve_oncall automation rule's own trigger_config scoping
-  // (modules/helpdesk/seed/003_automation_rules.sql), a pre-existing
-  // platform-wide limitation this change does not touch, not a restriction
-  // this route enforces).
-  entityTypeId: z.string().uuid().optional(),
-  workflowId: z.string().uuid().optional(),
+  // change). Team assignment works for every entity type: the resolve_oncall
+  // automation rules are unscoped (migration 0153, owner decision 2026-10-19)
+  // and ship with the core helpdesk module, so every tenant has them.
+  entityTypeId: z.guid().optional(),
+  workflowId: z.guid().optional(),
   catchUp: z.boolean().default(false),
   template: TemplateSchema,
 });
@@ -150,7 +150,7 @@ const UpdateRuleSchema = z.object({
   description: z.string().trim().max(2000).optional(),
   cronExpr: z.string().min(1).optional(),
   timezone: z.string().min(1).optional(),
-  workflowId: z.string().uuid().optional(),
+  workflowId: z.guid().optional(),
   catchUp: z.boolean().optional(),
   template: TemplateSchema.optional(),
   status: z.enum(["active", "paused", "archived"]).optional(),
@@ -158,7 +158,7 @@ const UpdateRuleSchema = z.object({
 
 const ExecutionsQuerySchema = z.object({
   status: z.enum(["success", "failed", "skipped"]).optional(),
-  cursor: z.string().uuid().optional(),
+  cursor: z.guid().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
@@ -336,9 +336,17 @@ router.post(
     let nextFireAt: Date;
     try {
       validateCronExpr(input.cronExpr);
+      assertMinFireInterval(
+        input.cronExpr,
+        input.timezone,
+        env.SCHEDULE_MIN_INTERVAL_MINUTES,
+      );
       nextFireAt = computeNextFireAt(input.cronExpr, input.timezone);
     } catch (err) {
-      if (err instanceof InvalidCronExpressionError) {
+      if (
+        err instanceof InvalidCronExpressionError ||
+        err instanceof CronIntervalTooShortError
+      ) {
         return c.json(
           {
             error: "VALIDATION_ERROR",
@@ -528,6 +536,26 @@ router.patch(
           )
           .limit(1);
         if (!existing) return { status: "not_found" as const };
+
+        // Checked here, not before the transaction, so it uses the stored timezone when the
+        // request does not change it. The tick's own thinning is the guarantee; this is feedback.
+        if (input.cronExpr !== undefined) {
+          try {
+            assertMinFireInterval(
+              input.cronExpr,
+              input.timezone ?? existing.timezone,
+              env.SCHEDULE_MIN_INTERVAL_MINUTES,
+            );
+          } catch (err) {
+            if (err instanceof CronIntervalTooShortError) {
+              return {
+                status: "invalid" as const,
+                refErrors: [{ field: "cronExpr", message: err.message }],
+              };
+            }
+            throw err;
+          }
+        }
 
         if (existing.status === "archived" && input.status !== undefined) {
           return { status: "archived_terminal" as const };

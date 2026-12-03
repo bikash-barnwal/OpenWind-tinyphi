@@ -1,6 +1,6 @@
 import React, { Suspense } from "react";
 import { Refine, Authenticated } from "@refinedev/core";
-import routerProvider from "@refinedev/react-router-v6";
+import routerProvider from "@refinedev/react-router";
 import {
   BrowserRouter,
   Routes,
@@ -60,7 +60,11 @@ import {
 } from "./lazy-routes.js";
 import { GlobalErrorBanner } from "./components/global-error-banner.js";
 import { GlobalAlertDialog } from "./components/global-alert-dialog.js";
+import { ToastHost } from "./components/toast.js";
 import { useIdleLogout } from "./hooks/use-idle-logout.js";
+import { useLocale } from "./lib/language.js";
+import { createI18nProvider } from "./lib/i18n-provider.js";
+import { useTranslation } from "react-i18next";
 import "./index.css";
 
 function AuthenticatedShell({
@@ -104,14 +108,24 @@ function RouteLoadingFallback(): React.ReactElement {
 }
 
 export function App(): React.ReactElement {
+  const { t } = useTranslation();
+  const { locale } = useLocale();
+
+  const i18nProvider = createI18nProvider(
+    (key, params) => (params ? t(key, params) : t(key)),
+    () => locale,
+  );
+
   return (
     <BrowserRouter>
       <GlobalErrorBanner />
       <GlobalAlertDialog />
+      <ToastHost />
       <Refine
         authProvider={authProvider}
         dataProvider={dataProvider}
         routerProvider={routerProvider}
+        i18nProvider={i18nProvider}
         options={{
           reactQuery: {
             // Prevents Authenticated from unmounting children on background auth
@@ -126,30 +140,38 @@ export function App(): React.ReactElement {
           {
             name: "dashboard",
             list: "/dashboard",
-            meta: { label: "Dashboard" },
+            meta: { label: t("nav.dashboard") },
           },
           {
             name: "analytics",
             list: "/analytics",
-            meta: { label: "Analytics" },
+            meta: { label: t("nav.analytics") },
           },
-          { name: "modules", list: "/modules", meta: { label: "Templates" } },
-          { name: "plugins", list: "/plugins", meta: { label: "Plugins" } },
+          {
+            name: "modules",
+            list: "/modules",
+            meta: { label: t("nav.templates") },
+          },
+          {
+            name: "plugins",
+            list: "/plugins",
+            meta: { label: t("nav.plugins") },
+          },
           {
             name: "records",
             list: "/records",
-            meta: { label: "Records" },
+            meta: { label: t("nav.records") },
           },
           {
             name: "workflows",
             list: "/workflows",
             show: "/workflows/:id",
-            meta: { label: "Workflows" },
+            meta: { label: t("nav.workflows") },
           },
           {
             name: "org-directory",
             list: "/org-directory",
-            meta: { label: "Org Chart" },
+            meta: { label: t("nav.orgChart") },
           },
         ]}
       >
@@ -208,6 +230,10 @@ export function App(): React.ReactElement {
               {/* All authenticated users */}
               <Route index element={<Navigate to="/dashboard" replace />} />
               <Route path="/dashboard" element={<Dashboard />} />
+              {/* "View as subordinate" (docs/specs/my-org-view.md R9): a manager reads a report's
+                  dashboard, read-only. Authorization is re-checked by the API on every request;
+                  this route existing grants nothing. */}
+              <Route path="/dashboard/team/:userId" element={<Dashboard />} />
               <Route path="/analytics" element={<Analytics />} />
               <Route path="/reporting" element={<ReportingPage />} />
               <Route path="/records" element={<AdminRecords />} />

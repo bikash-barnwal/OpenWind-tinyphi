@@ -1,6 +1,7 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import common from "./locales/en/common.json";
+import { getSavedLanguage } from "./lib/language-storage.js";
 
 /**
  * i18n scaffolding (PLAT-200, proof of concept)
@@ -48,14 +49,41 @@ import common from "./locales/en/common.json";
  *    is NOT part of this scaffold — `i18next-browser-languagedetector` (or
  *    a simple user-preference field) is the natural place to plug one in
  *    when that becomes a real requirement.
+ *
+ * 6. English is bundled in the entry chunk as the fallback. Every other
+ *    locale is a separate chunk loaded on demand by `loadLocale` (#1120), so
+ *    a new language needs no change here beyond `supportedLngs`.
  */
+const lazyLocales = import.meta.glob<{ default: Record<string, unknown> }>([
+  "./locales/*/common.json",
+  "!./locales/en/common.json",
+]);
+
+export async function loadLocale(lng: string): Promise<void> {
+  if (i18n.hasResourceBundle(lng, "common")) return;
+  const load = lazyLocales[`./locales/${lng}/common.json`];
+  if (!load) return;
+  const mod = await load();
+  i18n.addResourceBundle(lng, "common", mod.default, true, true);
+}
+
 void i18n.use(initReactI18next).init({
-  resources: {
-    en: { common },
-  },
-  lng: "en",
+  resources: { en: { common } },
+  lng: getSavedLanguage(),
   fallbackLng: "en",
-  supportedLngs: ["en"],
+  supportedLngs: [
+    "en",
+    "hi",
+    "mr",
+    "bn",
+    "ta",
+    "te",
+    "kn",
+    "fr",
+    "de",
+    "it",
+    "es",
+  ],
   defaultNS: "common",
   ns: ["common"],
   interpolation: {
@@ -64,4 +92,19 @@ void i18n.use(initReactI18next).init({
   returnNull: false,
 });
 
-export { i18n };
+// Set lang attribute at startup so screen readers and CSS font-selection rules
+// see the correct language before any React render (changeLocale keeps it in sync).
+document.documentElement.lang = getSavedLanguage();
+
+// A saved non-English language must have its bundle before the first render, or the UI
+// flashes English. English is already bundled, so the common path resolves immediately.
+const i18nReady: Promise<void> = loadLocale(getSavedLanguage())
+  .then(() => i18n.changeLanguage(getSavedLanguage()))
+  .then(() => undefined)
+  .catch((err: unknown) => {
+    console.error("i18n: failed to load saved locale, using English", err);
+    document.documentElement.lang = "en";
+    return i18n.changeLanguage("en").then(() => undefined);
+  });
+
+export { i18n, i18nReady };

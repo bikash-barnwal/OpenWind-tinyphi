@@ -1086,6 +1086,125 @@
       "when": 1791967479781,
       "tag": "0154_backfill_mandatory_ticket_fields",
       "breakpoints": false
+    },
+    {
+      "idx": 155,
+      "version": "7",
+      "when": 1791967480781,
+      "tag": "0155_sandbox_branding",
+      "breakpoints": false
+    },
+    {
+      "idx": 156,
+      "version": "7",
+      "when": 1791967481781,
+      "tag": "0156_superset_erasure_audit_actions",
+      "breakpoints": false
+    },
+    {
+      "idx": 157,
+      "version": "7",
+      "when": 1791967482781,
+      "tag": "0157_team_members_table",
+      "breakpoints": false
+    },
+    {
+      "idx": 158,
+      "version": "7",
+      "when": 1791967483781,
+      "tag": "0158_access_log_retention_role",
+      "breakpoints": false
+    },
+    {
+      "idx": 159,
+      "version": "7",
+      "when": 1793491200000,
+      "tag": "0159_modules_visibility_column_grant",
+      "breakpoints": false
+    },
+    {
+      "idx": 160,
+      "version": "7",
+      "when": 1793491201000,
+      "tag": "0160_oncall_rotations",
+      "breakpoints": false
+    },
+    {
+      "idx": 161,
+      "version": "7",
+      "when": 1793491202000,
+      "tag": "0161_platform_admin_slug_grant",
+      "breakpoints": false
+    },
+    {
+      "idx": 162,
+      "version": "7",
+      "when": 1793491203000,
+      "tag": "0162_tenant_login_key",
+      "breakpoints": false
+    },
+    {
+      "idx": 163,
+      "version": "7",
+      "when": 1793577601000,
+      "tag": "0163_oncall_rotation_sweeper_schedule_read",
+      "breakpoints": false
+    },
+    {
+      "idx": 164,
+      "version": "7",
+      "when": 1793664000000,
+      "tag": "0164_reporting_audit_retention_role",
+      "breakpoints": false
+    },
+    {
+      "idx": 165,
+      "version": "7",
+      "when": 1793750400000,
+      "tag": "0165_audit_log_tenant_policy_nullif",
+      "breakpoints": false
+    },
+    {
+      "idx": 166,
+      "version": "7",
+      "when": 1793836800000,
+      "tag": "0166_tenant_settings",
+      "breakpoints": false
+    },
+    {
+      "idx": 167,
+      "version": "7",
+      "when": 1793923200000,
+      "tag": "0167_reporting_audit_retention_index",
+      "breakpoints": false
+    },
+    {
+      "idx": 168,
+      "version": "7",
+      "when": 1794009600000,
+      "tag": "0168_superset_erasure_breached_action",
+      "breakpoints": false
+    },
+    {
+      "idx": 169,
+      "version": "7",
+      "when": 1794096000000,
+      "tag": "0169_superset_erasure_sweep_indexes",
+      "breakpoints": false
+    },
+    {
+      "idx": 170,
+      "version": "7",
+      "when": 1794182400000,
+      "tag": "0170_superset_erasure_requests",
+      "breakpoints": false
+    },
+    {
+      "idx": 171,
+      "version": "7",
+      "when": 1794268800000,
+      "tag": "0171_superset_erasure_requests_backfill",
+      "breakpoints": false
     }
   ]
 }

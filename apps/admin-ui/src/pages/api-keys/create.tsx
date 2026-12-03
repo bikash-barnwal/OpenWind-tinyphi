@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   Dialog,
   DialogContent,
@@ -51,6 +52,7 @@ export function CreateApiKeyModal({
   onClose,
   onCreated,
 }: CreateApiKeyModalProps): React.ReactElement {
+  const { t } = useTranslation();
   const [applicationName, setApplicationName] = useState("");
   const [applicationDescription, setApplicationDescription] = useState("");
   const [applicationContactEmail, setApplicationContactEmail] = useState("");
@@ -125,7 +127,9 @@ export function CreateApiKeyModal({
       })) as { data: { key: string } };
       setCreatedKey(res.data.key);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create key");
+      setError(
+        err instanceof Error ? err.message : t("apiKeys.failedToCreate"),
+      );
     } finally {
       setSaving(false);
     }
@@ -146,11 +150,9 @@ export function CreateApiKeyModal({
         {createdKey ? (
           <>
             <DialogTitle asChild>
-              <h2 className="page-title">Key created</h2>
+              <h2 className="page-title">{t("apiKeys.keyCreated2")}</h2>
             </DialogTitle>
-            <p className="page-subtitle">
-              Copy this key now — it cannot be shown again.
-            </p>
+            <p className="page-subtitle">{t("apiKeys.copyKeyNow")}</p>
             <pre
               style={{
                 padding: "12px",
@@ -170,7 +172,7 @@ export function CreateApiKeyModal({
                 resetForm();
               }}
             >
-              Done
+              {t("apiKeys.done")}
             </Button>
           </>
         ) : (
@@ -184,17 +186,14 @@ export function CreateApiKeyModal({
             >
               <div>
                 <DialogTitle asChild>
-                  <h2 className="page-title">New API Key</h2>
+                  <h2 className="page-title">{t("apiKeys.newApiKey")}</h2>
                 </DialogTitle>
-                <p className="page-subtitle">
-                  Register a third-party application that can access tickets via
-                  API.
-                </p>
+                <p className="page-subtitle">{t("apiKeys.createSubtitle")}</p>
               </div>
               <DialogClose asChild>
                 <button
                   type="button"
-                  aria-label="Close"
+                  aria-label={t("apiKeys.close")}
                   style={{
                     background: "none",
                     border: "none",
@@ -217,10 +216,12 @@ export function CreateApiKeyModal({
 
             <form onSubmit={(e) => void handleCreate(e)}>
               <div className="form-group">
-                <label className="form-label">Application Name *</label>
+                <label className="form-label">
+                  {t("apiKeys.applicationName")}
+                </label>
                 <input
                   className="form-input"
-                  placeholder="e.g. Acme Helpdesk Sync"
+                  placeholder={t("apiKeys.applicationNamePlaceholder")}
                   value={applicationName}
                   autoFocus
                   onChange={(e) => setApplicationName(e.target.value)}
@@ -229,10 +230,10 @@ export function CreateApiKeyModal({
               </div>
 
               <div className="form-group">
-                <label className="form-label">Description</label>
+                <label className="form-label">{t("apiKeys.description")}</label>
                 <input
                   className="form-input"
-                  placeholder="What this integration does"
+                  placeholder={t("apiKeys.descriptionPlaceholder")}
                   value={applicationDescription}
                   onChange={(e) => setApplicationDescription(e.target.value)}
                 />
@@ -240,12 +241,12 @@ export function CreateApiKeyModal({
 
               <div className="form-group">
                 <label className="form-label">
-                  Application Contact Email *
+                  {t("apiKeys.contactEmailLabel")}
                 </label>
                 <input
                   className="form-input"
                   type="email"
-                  placeholder="ops@example.com"
+                  placeholder={t("apiKeys.contactEmailPlaceholder")}
                   value={applicationContactEmail}
                   onChange={(e) => setApplicationContactEmail(e.target.value)}
                   required
@@ -253,10 +254,12 @@ export function CreateApiKeyModal({
               </div>
 
               <div className="form-group">
-                <label className="form-label">OIDC Client ID *</label>
+                <label className="form-label">
+                  {t("apiKeys.oidcClientId")}
+                </label>
                 <input
                   className="form-input"
-                  placeholder="acme-helpdesk-sync-client"
+                  placeholder={t("apiKeys.oidcClientIdPlaceholder")}
                   value={oidcClientId}
                   onChange={(e) => setOidcClientId(e.target.value)}
                   required
@@ -264,7 +267,9 @@ export function CreateApiKeyModal({
               </div>
 
               <div className="form-group">
-                <label className="form-label">Identity Provider *</label>
+                <label className="form-label">
+                  {t("apiKeys.identityProvider")}
+                </label>
                 <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
                   <Button
                     type="button"
@@ -273,7 +278,7 @@ export function CreateApiKeyModal({
                     }
                     onClick={() => setIdentityProviderMode("same")}
                   >
-                    Same auth provider
+                    {t("apiKeys.idpSame")}
                   </Button>
                   <Button
                     type="button"
@@ -284,7 +289,7 @@ export function CreateApiKeyModal({
                     }
                     onClick={() => setIdentityProviderMode("external")}
                   >
-                    External provider
+                    {t("apiKeys.idpExternal")}
                   </Button>
                 </div>
                 <p
@@ -293,40 +298,42 @@ export function CreateApiKeyModal({
                 >
                   {identityProviderMode === "same" ? (
                     <>
-                      This key&apos;s acting-person tokens will be verified
-                      against this platform&apos;s own identity provider — the
-                      default, and correct for almost every key.
+                      {t("apiKeys.idpSameDesc")}
                       {PRIMARY_ISSUER && (
                         <>
                           {" "}
-                          Currently:{" "}
+                          {t("apiKeys.idpCurrently")}{" "}
                           <code style={{ fontSize: 12 }}>{PRIMARY_ISSUER}</code>
                           .
                         </>
                       )}
                     </>
                   ) : (
-                    "Only choose this if the application's end users log in through a completely different identity provider than this platform's own — e.g. their own separate OIDC tenant."
+                    t("apiKeys.idpExternalDesc")
                   )}
                 </p>
                 {identityProviderMode === "external" && (
                   <>
                     <div className="form-group">
-                      <label className="form-label">Issuer URL *</label>
+                      <label className="form-label">
+                        {t("apiKeys.issuerUrl")}
+                      </label>
                       <input
                         className="form-input"
                         type="url"
-                        placeholder="https://auth.example.com"
+                        placeholder={t("apiKeys.issuerUrlPlaceholder")}
                         value={externalIssuer}
                         onChange={(e) => setExternalIssuer(e.target.value)}
                         required
                       />
                     </div>
                     <div className="form-group">
-                      <label className="form-label">External Org ID *</label>
+                      <label className="form-label">
+                        {t("apiKeys.externalOrgId")}
+                      </label>
                       <input
                         className="form-input"
-                        placeholder="the org id this application's users belong to on that issuer"
+                        placeholder={t("apiKeys.externalOrgIdPlaceholder")}
                         value={externalOrgId}
                         onChange={(e) => setExternalOrgId(e.target.value)}
                         required
@@ -337,7 +344,7 @@ export function CreateApiKeyModal({
               </div>
 
               <div className="form-group">
-                <label className="form-label">Permissions *</label>
+                <label className="form-label">{t("apiKeys.permissions")}</label>
                 <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
                   <Button
                     type="button"
@@ -346,7 +353,7 @@ export function CreateApiKeyModal({
                     }
                     onClick={() => setScopeMode("read-only")}
                   >
-                    Read-only
+                    {t("apiKeys.readOnly")}
                   </Button>
                   <Button
                     type="button"
@@ -355,14 +362,14 @@ export function CreateApiKeyModal({
                     }
                     onClick={() => setScopeMode("read-write")}
                   >
-                    Read-write
+                    {t("apiKeys.readWrite")}
                   </Button>
                   <Button
                     type="button"
                     variant={scopeMode === "custom" ? "primary" : "secondary"}
                     onClick={() => setScopeMode("custom")}
                   >
-                    Custom
+                    {t("apiKeys.custom")}
                   </Button>
                 </div>
                 {scopeMode === "custom" && (
@@ -402,7 +409,7 @@ export function CreateApiKeyModal({
                 disabled={!isValid || saving}
                 style={{ marginTop: "16px" }}
               >
-                {saving ? "Creating…" : "Create Key"}
+                {saving ? t("apiKeys.creating") : t("apiKeys.createKey")}
               </Button>
             </form>
           </>

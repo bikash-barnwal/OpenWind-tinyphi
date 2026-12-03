@@ -27,19 +27,31 @@ vi.mock("bullmq", () => ({
 }));
 
 const mockExecute = vi.fn();
+const mockSetRole = vi.fn();
+const mockTx = { execute: (...args: unknown[]) => mockExecute(...args) };
 vi.mock("@platform/db", () => ({
-  db: { execute: (...args: unknown[]) => mockExecute(...args) },
+  db: { transaction: (cb: (tx: unknown) => unknown) => cb(mockTx) },
+  setAccessLogRetentionRole: (...args: unknown[]) => mockSetRole(...args),
+  setReportingAuditRetentionRole: vi.fn(),
 }));
 
 const mockLoggerInfo = vi.fn();
+const mockLoggerWarn = vi.fn();
+const mockLoggerError = vi.fn();
 vi.mock("@platform/logger", () => ({
   logger: {
     info: (...args: unknown[]) => mockLoggerInfo(...args),
-    error: vi.fn(),
+    warn: (...args: unknown[]) => mockLoggerWarn(...args),
+    error: (...args: unknown[]) => mockLoggerError(...args),
   },
 }));
 
 vi.mock("./queues.js", () => ({ connection: {} }));
+const mockReportingSweep = vi.fn();
+vi.mock("./reporting-audit-retention.js", () => ({
+  runReportingAuditRetentionSweep: (...args: unknown[]) =>
+    mockReportingSweep(...args),
+}));
 
 const { runAccessLogRetentionSweep } =
   await import("./access-log-retention.js");
@@ -53,7 +65,28 @@ function batchResult(deletedCount: number) {
 describe("runAccessLogRetentionSweep", () => {
   beforeEach(() => {
     mockExecute.mockReset();
+    mockSetRole.mockReset();
     mockLoggerInfo.mockReset();
+    mockLoggerWarn.mockReset();
+    mockLoggerError.mockReset();
+    mockReportingSweep.mockReset();
+    mockReportingSweep.mockResolvedValue(0);
+  });
+
+  it("runs every batch after switching to the retention role (#1131)", async () => {
+    const order: string[] = [];
+    mockSetRole.mockImplementation(() => {
+      order.push("role");
+    });
+    mockExecute.mockImplementationOnce(async () => {
+      order.push("sql");
+      return batchResult(1);
+    });
+
+    await runAccessLogRetentionSweep();
+
+    expect(mockSetRole).toHaveBeenCalledWith(mockTx);
+    expect(order).toEqual(["role", "sql"]);
   });
 
   it("stops after one batch when the batch is smaller than the limit", async () => {
@@ -101,6 +134,69 @@ describe("runAccessLogRetentionSweep", () => {
       expect.objectContaining({ totalDeleted: 0 }),
       expect.stringContaining("sweep complete"),
     );
+  });
+
+  it("warns when it stops at the batch cap with a full last batch", async () => {
+    mockExecute.mockResolvedValue(batchResult(BATCH_LIMIT));
+
+    await runAccessLogRetentionSweep();
+
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ maxBatches: 20, batchLimit: BATCH_LIMIT }),
+      expect.stringContaining("batch cap"),
+    );
+  });
+
+  it("does not warn when the last batch was partial", async () => {
+    mockExecute.mockResolvedValueOnce(batchResult(BATCH_LIMIT));
+    mockExecute.mockResolvedValueOnce(batchResult(3));
+
+    await runAccessLogRetentionSweep();
+
+    expect(mockLoggerWarn).not.toHaveBeenCalled();
+  });
+
+  it("still runs the reporting sweep when an access-log batch throws, and fails the job", async () => {
+    mockExecute.mockRejectedValueOnce(new Error("lock timeout"));
+
+    await expect(runAccessLogRetentionSweep()).rejects.toThrow("lock timeout");
+
+    expect(mockReportingSweep).toHaveBeenCalledTimes(1);
+    expect(mockLoggerError).toHaveBeenCalledTimes(1);
+    expect(mockLoggerError).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.stringContaining("lock timeout") }),
+      expect.stringContaining("access-log detail sweep failed"),
+    );
+  });
+
+  it("logs a reporting sweep failure under its own name, after the access-log sweep finished", async () => {
+    mockExecute.mockResolvedValueOnce(batchResult(7));
+    mockReportingSweep.mockRejectedValueOnce(new Error("role missing"));
+
+    await expect(runAccessLogRetentionSweep()).rejects.toThrow("role missing");
+
+    expect(mockLoggerInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ totalDeleted: 7 }),
+      expect.stringContaining("sweep complete"),
+    );
+    expect(mockLoggerError).toHaveBeenCalledTimes(1);
+    expect(mockLoggerError).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.stringContaining("role missing") }),
+      expect.stringContaining("reporting audit sweep failed"),
+    );
+  });
+
+  it("reports both failures when both sweeps throw", async () => {
+    mockExecute.mockRejectedValueOnce(new Error("first"));
+    mockReportingSweep.mockRejectedValueOnce(new Error("second"));
+
+    const err: unknown = await runAccessLogRetentionSweep().catch(
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(AggregateError);
+    expect((err as AggregateError).errors).toHaveLength(2); // narrowed by the instanceof above
+    expect(mockLoggerError).toHaveBeenCalledTimes(2);
   });
 
   it("invokes the sweep when the worker processor runs", async () => {

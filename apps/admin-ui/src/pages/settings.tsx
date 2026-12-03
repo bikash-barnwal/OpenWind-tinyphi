@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
+import { useTranslation } from "react-i18next";
 import {
   applyTheme,
   applyAccent,
@@ -10,6 +11,11 @@ import {
   type ThemeMode,
   type AccentColor,
 } from "../lib/theme.js";
+import {
+  useLocale,
+  SUPPORTED_LANGUAGES,
+  isTranslatedLanguage,
+} from "../lib/language.js";
 import { fetchWithAuth, API_URL } from "../lib/api.js";
 import { userManager } from "../authProvider.js";
 
@@ -19,11 +25,50 @@ type ModuleRow = {
   isVisible: boolean;
 };
 
-type SettingsTab = "appearance" | "notifications" | "templates";
+type SettingsTab =
+  | "appearance"
+  | "language"
+  | "organization"
+  | "notifications"
+  | "templates";
+
+const TIMEZONES =
+  typeof Intl !== "undefined" && typeof Intl.supportedValuesOf === "function"
+    ? Intl.supportedValuesOf("timeZone")
+    : [
+        "UTC",
+        "America/New_York",
+        "America/Chicago",
+        "America/Denver",
+        "America/Los_Angeles",
+        "Europe/London",
+        "Europe/Paris",
+        "Europe/Berlin",
+        "Asia/Kolkata",
+        "Asia/Tokyo",
+        "Asia/Singapore",
+        "Australia/Sydney",
+      ];
+
+const LANGUAGE_NAMES: Record<string, string> = {
+  en: "English",
+  hi: "हिन्दी",
+  mr: "मराठी",
+  bn: "বাংলা",
+  ta: "தமிழ்",
+  te: "తెలుగు",
+  kn: "ಕನ್ನಡ",
+  fr: "Français",
+  de: "Deutsch",
+  it: "Italiano",
+  es: "Español",
+};
 
 export function Settings(): React.ReactElement {
+  const { t } = useTranslation();
   const [theme, setTheme] = useState<ThemeMode>(getSavedTheme);
   const [accent, setAccent] = useState<AccentColor>(getSavedAccent);
+  const { locale, changeLocale } = useLocale();
 
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
 
@@ -36,6 +81,49 @@ export function Settings(): React.ReactElement {
   const [outboundEnabled, setOutboundEnabled] = useState(false);
   const [outboundLoading, setOutboundLoading] = useState(false);
   const [outboundToggling, setOutboundToggling] = useState(false);
+
+  const [defaultTimezone, setDefaultTimezone] = useState<string>("");
+  const [timezoneLoading, setTimezoneLoading] = useState(false);
+  const [timezoneSaving, setTimezoneSaving] = useState(false);
+  const [timezoneError, setTimezoneError] = useState<string | null>(null);
+  const timezoneDirtyRef = useRef(false);
+
+  useEffect(() => {
+    setTimezoneLoading(true);
+    void fetchWithAuth(`${API_URL}/admin/tenant-settings`)
+      .then((res) => {
+        if (timezoneDirtyRef.current) return;
+        const data = (res as { data?: { defaultTimezone?: string | null } })
+          .data;
+        setDefaultTimezone(data?.defaultTimezone ?? "");
+      })
+      .catch(() => {
+        // Fallback gracefully if not yet created or configured
+      })
+      .finally(() => setTimezoneLoading(false));
+  }, []);
+
+  async function handleTimezoneChange(nextTz: string): Promise<void> {
+    if (!isAdmin) return;
+    timezoneDirtyRef.current = true;
+    const prev = defaultTimezone;
+    setDefaultTimezone(nextTz);
+    setTimezoneSaving(true);
+    setTimezoneError(null);
+    try {
+      await fetchWithAuth(`${API_URL}/admin/tenant-settings`, {
+        method: "PATCH",
+        body: JSON.stringify({ defaultTimezone: nextTz || null }),
+      });
+    } catch (err) {
+      setDefaultTimezone(prev);
+      setTimezoneError(
+        err instanceof Error ? err.message : t("settings.failedToSaveTimezone"),
+      );
+    } finally {
+      setTimezoneSaving(false);
+    }
+  }
 
   useEffect(() => {
     void userManager.getUser().then((u) => {
@@ -55,7 +143,12 @@ export function Settings(): React.ReactElement {
   // Fall back to Appearance if the active tab is admin-only and the user
   // turns out not to be an admin (or role hasn't loaded yet).
   useEffect(() => {
-    if (!isAdmin && activeTab !== "appearance") {
+    if (
+      !isAdmin &&
+      activeTab !== "appearance" &&
+      activeTab !== "language" &&
+      activeTab !== "organization"
+    ) {
       setActiveTab("appearance");
     }
   }, [isAdmin, activeTab]);
@@ -143,7 +236,7 @@ export function Settings(): React.ReactElement {
   }> = [
     {
       id: "appearance",
-      label: "Appearance",
+      label: t("settings.tabAppearance"),
       icon: (
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -160,11 +253,49 @@ export function Settings(): React.ReactElement {
         </svg>
       ),
     },
+    {
+      id: "language" as const,
+      label: t("settings.tabLanguage"),
+      icon: (
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          fill="none"
+          viewBox="0 0 24 24"
+          strokeWidth="2"
+          stroke="currentColor"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="m10.5 21 5.25-11.25L21 21m-9-3h7.5M3 5.621a48.474 48.474 0 0 1 6-.371m0 0c1.12 0 2.233.038 3.334.114M9 5.25V3m3.334 2.364C11.176 10.658 7.69 15.08 3 17.502m9.334-12.138c.896.061 1.785.147 2.666.257m-4.589 8.495a18.023 18.023 0 0 1-3.827-5.802"
+          />
+        </svg>
+      ),
+    },
+    {
+      id: "organization" as const,
+      label: t("settings.tabOrganization", "Organization"),
+      icon: (
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          fill="none"
+          viewBox="0 0 24 24"
+          strokeWidth="2"
+          stroke="currentColor"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="M3.75 21h16.5M4.5 3h15M5.25 3v18m13.5-18v18M9 6.75h1.5m-1.5 3h1.5m-1.5 3h1.5m3-6H15m-1.5 3H15m-1.5 3H15M9 21v-3.375c0-.621.504-1.125 1.125-1.125h3.75c.621 0 1.125.504 1.125 1.125V21"
+          />
+        </svg>
+      ),
+    },
     ...(isAdmin
       ? [
           {
             id: "notifications" as const,
-            label: "Notifications",
+            label: t("settings.tabNotifications"),
             icon: (
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -183,7 +314,7 @@ export function Settings(): React.ReactElement {
           },
           {
             id: "templates" as const,
-            label: "Templates",
+            label: t("settings.tabTemplates"),
             icon: (
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -228,9 +359,9 @@ export function Settings(): React.ReactElement {
             {/* Theme toggle */}
             <div className="settings-field">
               <div className="settings-field-label">
-                <span>Color mode</span>
+                <span>{t("settings.colorMode")}</span>
                 <span className="settings-field-hint">
-                  Switch between dark and light interface
+                  {t("settings.colorModeHint")}
                 </span>
               </div>
               <div className="theme-toggle-group">
@@ -254,7 +385,7 @@ export function Settings(): React.ReactElement {
                       />
                     </svg>
                   </span>
-                  Dark
+                  {t("settings.dark")}
                 </button>
                 <button
                   className={`theme-option ${theme === "light" ? "active" : ""}`}
@@ -276,7 +407,7 @@ export function Settings(): React.ReactElement {
                       />
                     </svg>
                   </span>
-                  Light
+                  {t("settings.light")}
                 </button>
               </div>
             </div>
@@ -284,9 +415,9 @@ export function Settings(): React.ReactElement {
             {/* Accent color */}
             <div className="settings-field">
               <div className="settings-field-label">
-                <span>Accent color</span>
+                <span>{t("settings.accentColor")}</span>
                 <span className="settings-field-hint">
-                  Sets the primary highlight color across the UI
+                  {t("settings.accentColorHint")}
                 </span>
               </div>
               <div className="color-palette">
@@ -307,8 +438,8 @@ export function Settings(): React.ReactElement {
                 ))}
                 <label
                   className={`color-swatch color-swatch-custom ${accent.id === "custom" ? "selected" : ""}`}
-                  title="Custom color"
-                  aria-label="Custom color"
+                  title={t("settings.customColor")}
+                  aria-label={t("settings.customColor")}
                   style={
                     {
                       "--swatch-color": `hsl(${accent.h}, ${accent.s}%, ${accent.l}%)`,
@@ -323,7 +454,7 @@ export function Settings(): React.ReactElement {
                     type="color"
                     value={hslToHex(accent.h, accent.s, accent.l)}
                     onChange={(e) => handleCustomAccent(e.target.value)}
-                    aria-label="Pick a custom accent color"
+                    aria-label={t("settings.pickCustomColor")}
                   />
                 </label>
               </div>
@@ -351,7 +482,7 @@ export function Settings(): React.ReactElement {
             {outboundLoading ? (
               <div className="settings-field">
                 <span className="settings-field-hint">
-                  Loading notification settings…
+                  {t("settings.loadingNotifications")}
                 </span>
               </div>
             ) : (
@@ -365,11 +496,11 @@ export function Settings(): React.ReactElement {
                 }}
               >
                 <div className="settings-field-label">
-                  <span>Outbound notifications</span>
+                  <span>{t("settings.outboundNotifications")}</span>
                   <span className="settings-field-hint">
                     {outboundEnabled
-                      ? "Email/SMS/WhatsApp handoff is active — turn off if the outbound service is misbehaving"
-                      : "Outbound handoff is disabled — in-app notifications keep working normally"}
+                      ? t("settings.outboundEnabled")
+                      : t("settings.outboundDisabled")}
                   </span>
                 </div>
                 <label className="settings-toggle">
@@ -388,13 +519,146 @@ export function Settings(): React.ReactElement {
           </div>
         )}
 
+        {activeTab === "language" && (
+          <div className="settings-section-body">
+            <div className="settings-field">
+              <div className="settings-field-label">
+                <span>{t("settings.displayLanguage")}</span>
+                <span className="settings-field-hint">
+                  {t("settings.displayLanguageHint")}
+                </span>
+              </div>
+              <div
+                className="language-list"
+                role="listbox"
+                aria-label={t("settings.selectDisplayLanguage")}
+              >
+                {SUPPORTED_LANGUAGES.map((lng) => {
+                  const isTranslated = isTranslatedLanguage(lng);
+                  return (
+                    <button
+                      key={lng}
+                      type="button"
+                      role="option"
+                      aria-selected={locale === lng}
+                      aria-disabled={!isTranslated}
+                      disabled={!isTranslated}
+                      className={`language-option ${locale === lng ? "language-option-active" : ""} ${!isTranslated ? "language-option-disabled" : ""}`}
+                      onClick={() => {
+                        if (isTranslated) {
+                          void changeLocale(lng);
+                        }
+                      }}
+                    >
+                      <span className="language-option-name">
+                        {LANGUAGE_NAMES[lng] ?? lng}
+                      </span>
+                      {!isTranslated && (
+                        <span className="language-option-badge">
+                          {t("settings.comingSoon")}
+                        </span>
+                      )}
+                      {locale === lng && (
+                        <svg
+                          xmlns="http://www.w3.org/2000/svg"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          strokeWidth="2.5"
+                          stroke="currentColor"
+                          style={{ width: 16, height: 16, flexShrink: 0 }}
+                          aria-hidden="true"
+                        >
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            d="m4.5 12.75 6 6 9-13.5"
+                          />
+                        </svg>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Organization — default timezone (#1158) */}
+        {activeTab === "organization" && (
+          <div className="settings-section-body">
+            <div
+              className="settings-field"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "16px",
+              }}
+            >
+              <div className="settings-field-label">
+                <span>{t("settings.defaultTimezone", "Default Timezone")}</span>
+                <span className="settings-field-hint">
+                  {t(
+                    "settings.defaultTimezoneHint",
+                    "The organization default timezone used for schedule rules and on-call rotations.",
+                  )}
+                </span>
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "flex-end",
+                }}
+              >
+                <select
+                  aria-label={t("settings.defaultTimezone", "Default Timezone")}
+                  className="settings-select"
+                  disabled={!isAdmin || timezoneLoading || timezoneSaving}
+                  value={defaultTimezone}
+                  onChange={(e) => void handleTimezoneChange(e.target.value)}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "6px",
+                    border: "1px solid var(--border-color, #ccc)",
+                    background: "var(--bg-primary, #fff)",
+                    color: "var(--text-primary, #000)",
+                  }}
+                >
+                  <option value="">
+                    {t("settings.defaultTimezoneUtc", "UTC (System Default)")}
+                  </option>
+                  {TIMEZONES.map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                </select>
+                {timezoneError && (
+                  <div
+                    style={{
+                      color: "var(--error-color, #e53935)",
+                      fontSize: 12,
+                      marginTop: 4,
+                    }}
+                  >
+                    {timezoneError}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Templates — admin only. Global, platform-wide toggle for which
             templates appear in every tenant's Templates page. */}
         {activeTab === "templates" && isAdmin && (
           <div className="settings-section-body">
             {templatesLoading ? (
               <div className="settings-field">
-                <span className="settings-field-hint">Loading templates…</span>
+                <span className="settings-field-hint">
+                  {t("settings.loadingTemplates")}
+                </span>
               </div>
             ) : (
               templateModules.map((m) => (
@@ -412,8 +676,8 @@ export function Settings(): React.ReactElement {
                     <span>{m.name}</span>
                     <span className="settings-field-hint">
                       {m.isVisible
-                        ? "Visible on the Templates page for everyone"
-                        : "Hidden — no tenant can see or install this template"}
+                        ? t("settings.templateVisible")
+                        : t("settings.templateHidden")}
                     </span>
                   </div>
                   <label className="settings-toggle">

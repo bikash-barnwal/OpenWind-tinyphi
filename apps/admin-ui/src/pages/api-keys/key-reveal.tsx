@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent, DialogTitle, Button } from "@platform/ui";
 
 export interface KeyRevealModalProps {
@@ -21,6 +22,7 @@ export function KeyRevealModal({
   rawKey,
   onClose,
 }: KeyRevealModalProps): React.ReactElement {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 
   function handleCopy(): void {
@@ -45,9 +47,7 @@ export function KeyRevealModal({
         <DialogTitle asChild>
           <h2 className="page-title">{title}</h2>
         </DialogTitle>
-        <p className="page-subtitle">
-          Copy this key now — it cannot be shown again.
-        </p>
+        <p className="page-subtitle">{t("apiKeys.copyKeyNow")}</p>
         <div style={{ position: "relative", marginTop: 12 }}>
           <pre
             style={{
@@ -64,7 +64,7 @@ export function KeyRevealModal({
           </pre>
           <button
             type="button"
-            aria-label="Copy key"
+            aria-label={t("apiKeys.copyKey")}
             onClick={handleCopy}
             style={{
               position: "absolute",
@@ -125,7 +125,7 @@ export function KeyRevealModal({
             onClose();
           }}
         >
-          Done
+          {t("apiKeys.done")}
         </Button>
       </DialogContent>
     </Dialog>

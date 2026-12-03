@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   embedDashboard,
@@ -22,9 +23,9 @@ import { getSavedTheme } from "../lib/theme.js";
 
 type DashboardKey = "tenant" | "user";
 
-const TABS: { key: DashboardKey; label: string }[] = [
-  { key: "tenant", label: "My Organisation Overview" },
-  { key: "user", label: "My Performance" },
+const TABS: { key: DashboardKey; labelKey: string }[] = [
+  { key: "tenant", labelKey: "reporting.tabOrganisation" },
+  { key: "user", labelKey: "reporting.tabPerformance" },
 ];
 
 /**
@@ -109,6 +110,7 @@ type GuestTokenResponse = {
 };
 
 export const ReportingPage: React.FC = () => {
+  const { t } = useTranslation();
   const mountRef = useRef<HTMLDivElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<DashboardKey>("tenant");
@@ -160,12 +162,7 @@ export const ReportingPage: React.FC = () => {
     });
   }, []);
 
-  const tabs = isStaff
-    ? TABS
-    : TABS.filter((t) => t.key === "user").map((t) => ({
-        ...t,
-        label: "My Performance",
-      }));
+  const tabs = isStaff ? TABS : TABS.filter((tab) => tab.key === "user");
 
   /**
    * Hand the SDK a fresh pass whenever it asks for one.
@@ -358,7 +355,9 @@ export const ReportingPage: React.FC = () => {
             {/* With one tab the strip is hidden, so the heading has to say which
                 dashboard this is — otherwise a customer gets an unlabelled page
                 and no clue that what they are looking at is only their own work. */}
-            {tabs.length === 1 && tabs[0] ? tabs[0].label : "Reporting"}
+            {tabs.length === 1 && tabs[0]
+              ? t(tabs[0].labelKey)
+              : t("reporting.title")}
           </h1>
           {tabs.length > 1 && (
             <div style={{ display: "flex", gap: 8 }} role="tablist">
@@ -382,7 +381,7 @@ export const ReportingPage: React.FC = () => {
                     fontSize: 14,
                   }}
                 >
-                  {tab.label}
+                  {t(tab.labelKey)}
                 </button>
               ))}
             </div>
@@ -403,7 +402,7 @@ export const ReportingPage: React.FC = () => {
             >
               <span
                 role="img"
-                aria-label="Reporting Info"
+                aria-label={t("reporting.infoLabel")}
                 tabIndex={0}
                 style={{
                   display: "inline-flex",
@@ -443,7 +442,7 @@ export const ReportingPage: React.FC = () => {
                     pointerEvents: "none",
                   }}
                 >
-                  For more detailed analysis, open the full report in Superset.
+                  {t("reporting.infoTooltip")}
                 </div>
               )}
             </div>
@@ -454,7 +453,7 @@ export const ReportingPage: React.FC = () => {
                 href={supersetSiteUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                title="Explore Detailed Report in Superset"
+                title={t("reporting.exploreSupersetTitle")}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -470,7 +469,7 @@ export const ReportingPage: React.FC = () => {
                   transition: "all 0.15s ease",
                 }}
               >
-                Explore Detailed Report →
+                {t("reporting.exploreReport")}
               </a>
             )}
           </div>
@@ -508,9 +507,7 @@ export const ReportingPage: React.FC = () => {
                 color: TOKENS.textMuted,
               }}
             >
-              <p style={{ margin: "0 0 12px" }}>
-                Reporting is not available right now.
-              </p>
+              <p style={{ margin: "0 0 12px" }}>{t("reporting.unavailable")}</p>
               <button
                 type="button"
                 onClick={() => setRetryCount((n) => n + 1)}
@@ -523,7 +520,7 @@ export const ReportingPage: React.FC = () => {
                   cursor: "pointer",
                 }}
               >
-                Try again
+                {t("reporting.tryAgain")}
               </button>
             </div>
           ) : (
@@ -547,7 +544,7 @@ export const ReportingPage: React.FC = () => {
                 // from here (different origin). Covering the frame with ours until
                 // it is ready means the branded loader is the only one seen.
                 <div
-                  aria-label="Loading dashboard"
+                  aria-label={t("reporting.loading")}
                   className="loading-center"
                   style={{
                     position: "absolute",
@@ -559,7 +556,7 @@ export const ReportingPage: React.FC = () => {
                   }}
                 >
                   <div className="spinner" />
-                  <div className="loader-text">Loading dashboard…</div>
+                  <div className="loader-text">{t("reporting.loading")}</div>
                 </div>
               )}
               <div

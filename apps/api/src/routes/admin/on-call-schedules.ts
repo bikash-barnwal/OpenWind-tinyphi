@@ -13,16 +13,11 @@
  * R6's "referenced_user_deleted" distinction is approximated as "no
  * tenant_users row found", not a true deactivation flag).
  *
- * tenant_users only gets a row for a user once they've actually logged into
- * OpenWind (packages/auth/src/middleware.ts upserts it from the JWT on every
- * request). GET /admin/members -- the picker this route's writes are
- * validated against -- sources from the live Zitadel org instead (same data
- * GET /users uses), so it can legitimately list an agent/admin who's never
- * logged in here. Without a fallback, that user is selectable but every
- * write referencing them 422s. validateScheduleRefs below falls back to the
- * same live Zitadel org+role check the picker uses, and upserts a
- * tenant_users row on a match so later lookups don't need to re-hit
- * Zitadel.
+ * Before each write opens its transaction, checkPickedPeople confirms every
+ * picked person holds an on-call role in the live Zitadel org (the same roles
+ * GET /admin/members lists) and records any of them who hasn't signed in yet,
+ * since tenant_users only fills on first sign-in. Anyone else gets a 422; a
+ * failed Zitadel lookup a 503.
  */
 
 import { Hono } from "hono";
@@ -30,17 +25,14 @@ import { zValidator } from "../../lib/validator.js";
 import { z } from "zod";
 import { and, eq, gt, or, inArray, isNull, lte, gte, asc } from "drizzle-orm";
 import type { AuthContext } from "@platform/auth";
-import {
-  requireAuth,
-  requireRole,
-  listOrgUsers,
-  listUserRolesByUserId,
-} from "@platform/auth";
+import { requireAuth, requireRole } from "@platform/auth";
 import {
   db,
   withTenantContext,
   onCallSchedules,
   teams,
+  teamMembers,
+  onCallRotations,
   tenantUsers,
 } from "@platform/db";
 import type { DbOrTx } from "@platform/db";
@@ -48,11 +40,26 @@ import {
   validateCrossTenantRefs,
   lookupValidIdsInTable,
   classifyOncallUser,
+  loadTeamMemberIds,
+  ROTATION_MIN_CYCLE_DAYS,
+  ROTATION_MAX_CYCLE_DAYS,
   type FieldError,
   type CrossTenantRefCheck,
 } from "@platform/teams";
 import { writeAuditEntry } from "@platform/audit";
+import {
+  alignRotationCursor,
+  releaseUpcomingWindows,
+  releaseWindowsAfter,
+} from "../../lib/rotation-windows.js";
 import { logger } from "@platform/logger";
+import {
+  checkPeopleAreOnCall,
+  peopleCheckResponse,
+  type PeopleCheck,
+} from "../../lib/oncall-people.js";
+
+class ScheduleNotFoundError extends Error {}
 
 type Vars = { Variables: { auth: AuthContext } };
 
@@ -60,25 +67,36 @@ const router = new Hono<Vars>();
 
 router.use("*", requireAuth(db));
 
-const ScheduleIdParamSchema = z.object({ id: z.string().uuid() });
+const ScheduleIdParamSchema = z.object({ id: z.guid() });
 
 const ListSchedulesQuerySchema = z.object({
-  teamId: z.string().uuid().optional(),
+  teamId: z.guid().optional(),
   from: z.coerce.date().optional(),
   to: z.coerce.date().optional(),
-  cursor: z.string().uuid().optional(),
+  cursor: z.guid().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
 const CreateScheduleSchema = z
   .object({
-    teamId: z.string().uuid(),
+    teamId: z.guid(),
     label: z.string().trim().min(1).max(200),
     startsAt: z.coerce.date(),
     endsAt: z.coerce.date(),
     primaryUserId: z.string().min(1),
     backupUserId: z.string().min(1).optional(),
     escalationManagerUserId: z.string().min(1).optional(),
+    // Repeat the roster: later windows are made by the rotation worker, each cycleDays long
+    // (docs/specs/oncall-team-rotation.md R4).
+    repeat: z
+      .object({
+        cycleDays: z
+          .number()
+          .int()
+          .min(ROTATION_MIN_CYCLE_DAYS)
+          .max(ROTATION_MAX_CYCLE_DAYS),
+      })
+      .optional(),
   })
   .refine((v) => v.startsAt < v.endsAt, {
     message: "startsAt must be before endsAt",
@@ -93,6 +111,7 @@ const UpdateScheduleSchema = z
     primaryUserId: z.string().min(1).optional(),
     backupUserId: z.string().min(1).optional(),
     escalationManagerUserId: z.string().min(1).optional(),
+    rotationStatus: z.enum(["active", "stopped"]).optional(),
   })
   .refine((v) => !(v.startsAt && v.endsAt) || v.startsAt < v.endsAt, {
     message: "startsAt must be before endsAt",
@@ -111,26 +130,34 @@ function isExclusionViolation(err: unknown): boolean {
   );
 }
 
+function checkPickedPeople(
+  auth: AuthContext,
+  input: {
+    primaryUserId?: string | undefined;
+    backupUserId?: string | undefined;
+    escalationManagerUserId?: string | undefined;
+  },
+): Promise<PeopleCheck> {
+  const picks = (
+    [
+      ["primaryUserId", input.primaryUserId],
+      ["backupUserId", input.backupUserId],
+      ["escalationManagerUserId", input.escalationManagerUserId],
+    ] as const
+  )
+    .filter((p): p is readonly [(typeof p)[0], string] => !!p[1])
+    .map(([field, userId]) => ({ field, userId }));
+  return checkPeopleAreOnCall(auth, picks);
+}
+
 // Runs under the caller's withTenantContext tx (not the raw db client) so
 // these lookups are defended by RLS as a second layer, not just the
 // explicit tenantId filters already applied (PR #583-series review: an
 // app-layer-only check with no RLS backstop is one accidental edit away
 // from a cross-tenant leak).
-// Must match GET /admin/members' role filter (apps/api/src/routes/admin/
-// members.ts) -- that route is this one's picker, so a role accepted there
-// has to be accepted here too, or a pickable user 422s on save (as
-// happened when members.ts was broadened to include "user" without this
-// list being updated to match). See members.ts's header comment for why
-// "user" is included here despite normally being the customer role.
-const ONCALL_ASSIGNABLE_ROLES = ["agent", "admin", "user"];
-
-const INVALID_REFERENCE_MESSAGE =
-  "Referenced resource does not exist or is not accessible";
-
 async function validateScheduleRefs(
   tx: DbOrTx,
   tenantId: string,
-  orgId: string | undefined,
   input: {
     teamId?: string | undefined;
     primaryUserId?: string | undefined;
@@ -185,57 +212,46 @@ async function validateScheduleRefs(
       undefined, // tenant_users has no soft-delete column
       tenantId,
     );
-    const refIds = [...new Set(userRefs.map((r) => r.refId))];
-    const validIds = await userLookup(refIds);
-    const missingIds = refIds.filter((id) => !validIds.has(id));
-
-    if (missingIds.length > 0 && orgId) {
-      const [orgUsers, rolesByUserId] = await Promise.all([
-        listOrgUsers(orgId),
-        listUserRolesByUserId(orgId),
-      ]);
-      const orgUsersById = new Map(orgUsers.map((u) => [u.userId, u]));
-
-      for (const id of missingIds) {
-        const orgUser = orgUsersById.get(id);
-        const roles = rolesByUserId.get(id) ?? [];
-        if (
-          !orgUser ||
-          !roles.some((r) => ONCALL_ASSIGNABLE_ROLES.includes(r))
-        ) {
-          continue;
-        }
-        validIds.add(id);
-        // Same self-sync upsert packages/auth/src/middleware.ts does on
-        // login, so a user we've just confirmed exists in the org doesn't
-        // require re-hitting Zitadel on the next validation or display-name
-        // lookup (at most 3 rows per request -- not worth batching).
-        await tx
-          .insert(tenantUsers)
-          .values({
-            tenantId,
-            userId: id,
-            email: orgUser.email || null,
-            displayName: orgUser.displayName || null,
-          })
-          .onConflictDoUpdate({
-            target: [tenantUsers.tenantId, tenantUsers.userId],
-            set: {
-              email: orgUser.email || null,
-              displayName: orgUser.displayName || null,
-            },
-          });
-      }
-    }
-
-    for (const { fieldName, refId } of userRefs) {
-      if (!validIds.has(refId)) {
-        errors.push({ field: fieldName, message: INVALID_REFERENCE_MESSAGE });
-      }
-    }
+    const userErrors = await validateCrossTenantRefs(userRefs, userLookup);
+    errors.push(
+      ...userErrors.map((e: FieldError) => ({
+        field: e.field,
+        message: e.message,
+      })),
+    );
   }
 
   return errors;
+}
+
+const NOT_TEAM_MEMBER_MESSAGE =
+  "This person isn't a member of the selected team";
+
+// Roles being set must be held by members of the team (oncall-team-rotation
+// R3). Only changed roles are checked, so an old window that still names a
+// former member stays editable. A team with no members keeps the old
+// any-eligible-user behaviour.
+async function validateTeamMembership(
+  tx: DbOrTx,
+  tenantId: string,
+  teamId: string,
+  changed: { field: string; userId: string | undefined }[],
+): Promise<{ field: string; message: string }[]> {
+  const picks = changed.filter(
+    (p): p is { field: string; userId: string } => !!p.userId,
+  );
+  if (picks.length === 0) return [];
+  const members = await tx
+    .select({ userId: teamMembers.userId })
+    .from(teamMembers)
+    .where(
+      and(eq(teamMembers.tenantId, tenantId), eq(teamMembers.teamId, teamId)),
+    );
+  if (members.length === 0) return [];
+  const memberIds = new Set(members.map((m) => m.userId));
+  return picks
+    .filter((p) => !memberIds.has(p.userId))
+    .map((p) => ({ field: p.field, message: NOT_TEAM_MEMBER_MESSAGE }));
 }
 
 // GET /admin/on-call-schedules
@@ -479,21 +495,94 @@ router.post(
     const input = c.req.valid("json");
 
     try {
+      const refused = peopleCheckResponse(
+        c,
+        await checkPickedPeople(auth, input),
+      );
+      if (refused) return refused;
       const result = await withTenantContext(auth.tenantId, async (tx) => {
-        const refErrors = await validateScheduleRefs(
-          tx,
-          auth.tenantId,
-          auth.orgId,
-          input,
-        );
+        const refErrors = await validateScheduleRefs(tx, auth.tenantId, input);
+        if (refErrors.length === 0) {
+          refErrors.push(
+            ...(await validateTeamMembership(tx, auth.tenantId, input.teamId, [
+              { field: "primaryUserId", userId: input.primaryUserId },
+              { field: "backupUserId", userId: input.backupUserId },
+              {
+                field: "escalationManagerUserId",
+                userId: input.escalationManagerUserId,
+              },
+            ])),
+          );
+        }
         if (refErrors.length > 0) {
           return { status: "invalid" as const, refErrors };
+        }
+        let rotationId: string | null = null;
+        if (input.repeat) {
+          const members = await loadTeamMemberIds(
+            tx,
+            auth.tenantId,
+            input.teamId,
+          );
+          if (members.length === 0) {
+            return {
+              status: "invalid" as const,
+              refErrors: [
+                {
+                  field: "repeat",
+                  message:
+                    "A repeating roster needs a team with at least one member",
+                },
+              ],
+            };
+          }
+          const [active] = await tx
+            .select({ id: onCallRotations.id })
+            .from(onCallRotations)
+            .where(
+              and(
+                eq(onCallRotations.tenantId, auth.tenantId),
+                eq(onCallRotations.teamId, input.teamId),
+                eq(onCallRotations.status, "active"),
+              ),
+            )
+            .limit(1);
+          if (active) return { status: "rotation_exists" as const };
+          const [rotation] = await tx
+            .insert(onCallRotations)
+            .values({
+              tenantId: auth.tenantId,
+              teamId: input.teamId,
+              cycleDays: input.repeat.cycleDays,
+              nextStartsAt: input.endsAt,
+              lastPrimaryUserId: input.primaryUserId,
+              lastBackupUserId: input.backupUserId ?? null,
+              escalationManagerUserId: input.escalationManagerUserId ?? null,
+              createdBy: auth.userId,
+            })
+            .returning();
+          if (!rotation) throw new Error("rotation insert returned no row");
+          rotationId = rotation.id;
+          await writeAuditEntry(tx, {
+            tenantId: auth.tenantId,
+            actorId: auth.userId,
+            actorType: "user",
+            resourceType: "on_call_rotation",
+            resourceId: rotation.id,
+            action: "created",
+            afterSnapshot: {
+              teamId: rotation.teamId,
+              cycleDays: rotation.cycleDays,
+              nextStartsAt: rotation.nextStartsAt,
+            },
+          });
         }
         const [row] = await tx
           .insert(onCallSchedules)
           .values({
             tenantId: auth.tenantId,
             teamId: input.teamId,
+            rotationId,
             label: input.label,
             startsAt: input.startsAt,
             endsAt: input.endsAt,
@@ -535,8 +624,35 @@ router.post(
           422,
         );
       }
+      if (result.status === "rotation_exists") {
+        return c.json(
+          {
+            error: "CONFLICT",
+            message: "This team already has an active rotation",
+          },
+          409,
+        );
+      }
       return c.json({ data: result.row }, 201);
     } catch (err: unknown) {
+      // The one-active-rotation-per-team index, hit by a concurrent create.
+      if (
+        err &&
+        typeof err === "object" &&
+        "cause" in err &&
+        err.cause &&
+        typeof err.cause === "object" &&
+        "code" in err.cause &&
+        err.cause.code === "23505"
+      ) {
+        return c.json(
+          {
+            error: "CONFLICT",
+            message: "This team already has an active rotation",
+          },
+          409,
+        );
+      }
       // GIST exclusion constraint violation (R5: overlapping window for the
       // same team + tenant).
       if (isExclusionViolation(err)) {
@@ -571,19 +687,24 @@ router.patch(
     const auth = c.get("auth");
     const { id } = c.req.valid("param");
     const input = c.req.valid("json");
+    const { rotationStatus, ...scheduleInput } = input;
 
     try {
+      const refused = peopleCheckResponse(
+        c,
+        await checkPickedPeople(auth, scheduleInput),
+      );
+      if (refused) return refused;
       const result = await withTenantContext(auth.tenantId, async (tx) => {
         const refErrors = await validateScheduleRefs(
           tx,
           auth.tenantId,
-          auth.orgId,
-          input,
+          scheduleInput,
         );
         if (refErrors.length > 0) {
           return { status: "invalid" as const, refErrors };
         }
-        const [existing] = await tx
+        const [peek] = await tx
           .select()
           .from(onCallSchedules)
           .where(
@@ -595,42 +716,240 @@ router.patch(
           )
           .limit(1);
 
-        if (!existing) return { status: "not_found" as const };
-        if (existing.startsAt <= new Date()) {
-          return { status: "already_started" as const };
+        if (!peek) return { status: "not_found" as const };
+        if (rotationStatus !== undefined && !peek.rotationId) {
+          return { status: "not_a_rotation" as const };
+        }
+
+        let existing = peek;
+        let lockedRotation: typeof onCallRotations.$inferSelect | undefined;
+        if (peek.rotationId) {
+          // Same lock, same order as the rotation worker (rotation first, then its windows), so an
+          // edit and a generation run cannot interleave.
+          const [rot] = await tx
+            .select()
+            .from(onCallRotations)
+            .where(
+              and(
+                eq(onCallRotations.id, peek.rotationId),
+                eq(onCallRotations.tenantId, auth.tenantId),
+              ),
+            )
+            .for("update");
+          if (!rot) return { status: "not_found" as const };
+          lockedRotation = rot;
+          const [locked] = await tx
+            .select()
+            .from(onCallSchedules)
+            .where(
+              and(
+                eq(onCallSchedules.id, id),
+                eq(onCallSchedules.tenantId, auth.tenantId),
+                isNull(onCallSchedules.deletedAt),
+              ),
+            )
+            .for("update");
+          if (!locked) return { status: "not_found" as const };
+          existing = locked;
+        }
+
+        if (rotationStatus !== undefined && lockedRotation) {
+          const resuming =
+            rotationStatus === "active" && lockedRotation.status !== "active";
+          if (resuming) {
+            const [liveTeam] = await tx
+              .select({ id: teams.id })
+              .from(teams)
+              .where(
+                and(
+                  eq(teams.id, lockedRotation.teamId),
+                  eq(teams.tenantId, auth.tenantId),
+                  isNull(teams.deletedAt),
+                ),
+              )
+              .limit(1);
+            if (!liveTeam) return { status: "team_deleted" as const };
+            const members = await loadTeamMemberIds(
+              tx,
+              auth.tenantId,
+              lockedRotation.teamId,
+            );
+            if (members.length === 0) return { status: "no_members" as const };
+          }
+        }
+
+        const now = new Date();
+        if (existing.startsAt <= now) {
+          // A window running now may only have its label or end changed, and the end must stay in
+          // the future: the people and start are already on call.
+          const touchesLocked =
+            (scheduleInput.startsAt !== undefined &&
+              scheduleInput.startsAt.getTime() !==
+                existing.startsAt.getTime()) ||
+            (scheduleInput.primaryUserId !== undefined &&
+              scheduleInput.primaryUserId !== existing.primaryUserId) ||
+            (scheduleInput.backupUserId !== undefined &&
+              scheduleInput.backupUserId !== existing.backupUserId) ||
+            (scheduleInput.escalationManagerUserId !== undefined &&
+              scheduleInput.escalationManagerUserId !==
+                existing.escalationManagerUserId);
+          if (existing.endsAt <= now || touchesLocked) {
+            return { status: "already_started" as const };
+          }
+          if (
+            scheduleInput.endsAt !== undefined &&
+            scheduleInput.endsAt <= now
+          ) {
+            return { status: "end_in_past" as const };
+          }
+        }
+
+        if (
+          (scheduleInput.startsAt ?? existing.startsAt) >=
+          (scheduleInput.endsAt ?? existing.endsAt)
+        ) {
+          return { status: "bad_window" as const };
+        }
+
+        const memberErrors = await validateTeamMembership(
+          tx,
+          auth.tenantId,
+          existing.teamId,
+          [
+            {
+              field: "primaryUserId",
+              userId:
+                scheduleInput.primaryUserId !== existing.primaryUserId
+                  ? scheduleInput.primaryUserId
+                  : undefined,
+            },
+            {
+              field: "backupUserId",
+              userId:
+                scheduleInput.backupUserId !== existing.backupUserId
+                  ? scheduleInput.backupUserId
+                  : undefined,
+            },
+            {
+              field: "escalationManagerUserId",
+              userId:
+                scheduleInput.escalationManagerUserId !==
+                existing.escalationManagerUserId
+                  ? scheduleInput.escalationManagerUserId
+                  : undefined,
+            },
+          ],
+        );
+        if (memberErrors.length > 0) {
+          return { status: "invalid" as const, refErrors: memberErrors };
+        }
+
+        // All validations passed -- now perform writes atomically
+        if (rotationStatus !== undefined && lockedRotation) {
+          const resuming =
+            rotationStatus === "active" && lockedRotation.status !== "active";
+          let currentRotation = lockedRotation;
+          if (rotationStatus !== lockedRotation.status) {
+            const [updatedRotation] = await tx
+              .update(onCallRotations)
+              .set({
+                status: rotationStatus,
+                ...(resuming ? { blockedReason: null } : {}),
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(onCallRotations.id, lockedRotation.id),
+                  eq(onCallRotations.tenantId, auth.tenantId),
+                ),
+              )
+              .returning();
+            if (updatedRotation) currentRotation = updatedRotation;
+
+            if (
+              rotationStatus === "stopped" &&
+              lockedRotation.status === "active"
+            ) {
+              await releaseUpcomingWindows(
+                tx,
+                auth.tenantId,
+                auth.userId,
+                currentRotation,
+                { exceptId: id },
+              );
+            }
+
+            await writeAuditEntry(tx, {
+              tenantId: auth.tenantId,
+              actorId: auth.userId,
+              actorType: "user",
+              resourceType: "on_call_rotation",
+              resourceId: lockedRotation.id,
+              action: "updated",
+              beforeSnapshot: {
+                status: lockedRotation.status,
+                endsOn: lockedRotation.endsOn,
+              },
+              afterSnapshot: {
+                status: currentRotation.status,
+                endsOn: currentRotation.endsOn,
+              },
+            });
+          }
+        }
+
+        const endChanges =
+          scheduleInput.endsAt !== undefined &&
+          scheduleInput.endsAt.getTime() !== existing.endsAt.getTime();
+        if (existing.rotationId && endChanges) {
+          // before the update, so a longer window does not hit the next one's exclusion constraint
+          await releaseWindowsAfter(tx, auth.tenantId, auth.userId, existing);
         }
 
         const [row] = await tx
           .update(onCallSchedules)
-          .set({ ...input, updatedAt: new Date() })
-          .where(eq(onCallSchedules.id, id))
+          .set({ ...scheduleInput, updatedAt: new Date() })
+          .where(
+            and(
+              eq(onCallSchedules.id, id),
+              eq(onCallSchedules.tenantId, auth.tenantId),
+              isNull(onCallSchedules.deletedAt),
+            ),
+          )
           .returning();
-        if (row) {
-          await writeAuditEntry(tx, {
-            tenantId: auth.tenantId,
-            actorId: auth.userId,
-            actorType: "user",
-            resourceType: "on_call_schedule",
-            resourceId: row.id,
-            action: "updated",
-            beforeSnapshot: {
-              label: existing.label,
-              startsAt: existing.startsAt,
-              endsAt: existing.endsAt,
-              primaryUserId: existing.primaryUserId,
-              backupUserId: existing.backupUserId,
-              escalationManagerUserId: existing.escalationManagerUserId,
-            },
-            afterSnapshot: {
-              label: row.label,
-              startsAt: row.startsAt,
-              endsAt: row.endsAt,
-              primaryUserId: row.primaryUserId,
-              backupUserId: row.backupUserId,
-              escalationManagerUserId: row.escalationManagerUserId,
-            },
-          });
+        // If the row vanished under mutation, throw to roll back transaction
+        if (!row) {
+          throw new ScheduleNotFoundError(
+            `Schedule ${id} vanished during update`,
+          );
         }
+        if (row.rotationId && endChanges) {
+          await alignRotationCursor(tx, auth.tenantId, auth.userId, row);
+        }
+        await writeAuditEntry(tx, {
+          tenantId: auth.tenantId,
+          actorId: auth.userId,
+          actorType: "user",
+          resourceType: "on_call_schedule",
+          resourceId: row.id,
+          action: "updated",
+          beforeSnapshot: {
+            label: existing.label,
+            startsAt: existing.startsAt,
+            endsAt: existing.endsAt,
+            primaryUserId: existing.primaryUserId,
+            backupUserId: existing.backupUserId,
+            escalationManagerUserId: existing.escalationManagerUserId,
+          },
+          afterSnapshot: {
+            label: row.label,
+            startsAt: row.startsAt,
+            endsAt: row.endsAt,
+            primaryUserId: row.primaryUserId,
+            backupUserId: row.backupUserId,
+            escalationManagerUserId: row.escalationManagerUserId,
+          },
+        });
         return { status: "updated" as const, row };
       });
 
@@ -650,17 +969,69 @@ router.patch(
           404,
         );
       }
+      if (result.status === "not_a_rotation") {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: "Schedule is not part of a repeating rotation",
+          },
+          422,
+        );
+      }
+      if (result.status === "team_deleted") {
+        return c.json(
+          { error: "NOT_FOUND", message: "This team has been deleted" },
+          404,
+        );
+      }
+      if (result.status === "no_members") {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: "Cannot resume: this team has no members",
+          },
+          422,
+        );
+      }
+      if (result.status === "bad_window") {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: "startsAt must be before endsAt",
+            fields: [
+              { field: "endsAt", message: "startsAt must be before endsAt" },
+            ],
+          },
+          422,
+        );
+      }
+      if (result.status === "end_in_past") {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: "A window that is running can only end in the future",
+          },
+          422,
+        );
+      }
       if (result.status === "already_started") {
         return c.json(
           {
             error: "VALIDATION_ERROR",
-            message: "Only future-window schedule entries can be modified",
+            message:
+              "Only a window that has not started can be changed. A running window can only have its end moved later or earlier (still in the future)",
           },
           422,
         );
       }
       return c.json({ data: result.row });
     } catch (err: unknown) {
+      if (err instanceof ScheduleNotFoundError) {
+        return c.json(
+          { error: "NOT_FOUND", message: "Schedule not found" },
+          404,
+        );
+      }
       if (isExclusionViolation(err)) {
         return c.json(
           {

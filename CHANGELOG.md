@@ -3,6 +3,554 @@
 All notable changes to OpenWind are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased — Superset erasure requests: a durable record of what Superset still owes (#1212, part 1 of 2)]
+
+### Added
+
+- Table `superset_erasure_requests` (migration 0170, row-level security, `app_user` can read and insert, and update only the columns a request's life changes, but not delete). A request is written when Superset owes an erasure and kept until Superset has finished, so an erasure that stays open past the 90-day audit retention is no longer lost from the record. A completed request holds counts only: a database CHECK forbids a user id on it. One request is owed per person or tenant at a time (partial unique index).
+- The API writes a request in the same transaction as the `deleted` audit row when an admin erases a member and Superset could hold their data; the tenant purge writes one in the same transaction as `purge.completed`. Nothing is written when Superset is off, confirmed Stage 2 off, or the person was not a member.
+- The Superset erasure worker closes the requests a finished job covers in the same transaction as `superset_erasure.completed` (a tenant job also closes the tenant's user requests), only those made before Superset finished, and marks a request failed with the `superset_erasure.failed` row (it never creates one: a closed request holds no identifier, so a late failure of a duplicate job could not tell that the debt was paid). A request asked for again while still owed keeps its first `requested_at` (the 30-day clock does not restart) and gets `renewed_at`, so the job already running cannot close an erasure it did not cover. The job now records when Superset finished (`erasedAt`) so a retry closes the right set.
+- Migration 0171 opens a request for every erasure the audit log shows as unfinished, on deployments that have used Superset.
+- `supersetErasureOwed` in `@platform/redis`, the one rule for when a request is owed.
+
+### Notes
+
+- The reconcile sweep, the gauges and the alerts still read the audit log in this release; part 2 switches them to the table. The 90-day audit retention is unchanged.
+
+## [Unreleased — Superset erasure monitor: per-tenant counts, a stalled-monitor alert, callback logging (#1195 G-N5, S-N1, S-N2)]
+
+### Added
+
+- `openwind_superset_erasure_last_sweep_timestamp_seconds`, the Unix time at which the reconcile sweep last published a snapshot, and the alert `SupersetErasureMonitorStalled` (warning) when it is more than 30 minutes old. A stopped sweep used to leave the age gauges frozen, so an erasure at day 6 stayed at day 6 and the 7-day alert never fired. Setting `SUPERSET_DEPLOYMENT=off` on purpose clears the time, so a retired Superset does not alert; a deployment that never published has no series.
+- The Redis snapshot now carries a count per tenant (`ops:superset-erasure:unreconciled-tenant-counts`) and the sweep time (`ops:superset-erasure:swept-at`, kept 30 days). `writeSupersetUnreconciled` takes the per-tenant counts as a third argument.
+
+### Changed
+
+- A tenant whose sweep fails now carries its own previous count instead of a global floor. Before, `SupersetErasureUnreconciled` could never go down while any tenant kept failing, so completions in healthy tenants were never reflected. A snapshot written before the per-tenant counts existed falls back to its carried entries for one round.
+
+### Fixed
+
+- The Superset gauge callbacks (config mismatch, unreconciled count, oldest-open age, last sweep) log a failure at debug instead of swallowing it. A scrape still never fails on a Redis error.
+
+## [Unreleased — rate limiting on Superset erasure endpoints (#1081)]
+
+### Added
+
+- Added per-caller sliding-window rate limiting on Superset erasure endpoints (`/openwind/erasure/{user,tenant,cache}`) in `docker/superset/superset_config.py` (default 10 requests per minute, configured via `SUPERSET_ERASURE_RATE_LIMIT` and `SUPERSET_ERASURE_RATE_WINDOW_SECONDS`), bounding operational load on Superset and its metadata database and fulfilling ADR-019 Stage 2 Criterion 18 (#1081).
+- Implemented Redis sorted set rate tracking under `rl:erasure:<caller_id>` using an atomic Lua script for eviction, counting, and conditional `ZADD`, isolated from Superset's `superset_*` cache prefixes (#1081).
+- Added fail-open error handling for Redis connection timeouts/errors omitting unverified quota headers, with warning logging throttled to at most once per minute (#1081).
+- Added RFC 6585 `Retry-After` header on HTTP 429 rejections along with standard convention headers `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` on verified responses (#1081).
+- Added BullMQ client limiter (`max: 8, duration: 60_000`) on `superset-erasure` worker to pace job execution below the server rate limit across worker replicas (#1081).
+- Added bounded 429 delay handling in `superset-erasure` worker using `job.moveToDelayed` and BullMQ `DelayedError` (tracking `rateLimitedCount` with fallthrough after 60 delays, persisting running partial totals after each intermediate `more: true` call and across delays/failures, and capping `Retry-After` at 300s) (#1081).
+- Added telemetry metric outcome `superset_erasure_total{outcome="rate_limited"}` and warning alert `SupersetErasureRateLimited` for sustained HTTP 429 throttling (#1081).
+
+## [Unreleased — Superset erasure: record a missed 30-day target, keep it visible, index the sweep (#1195 G-N4, S-N3)]
+
+### Added
+
+- A new audit action, `superset_erasure.breached` (migration `0168`), written once, as the system, when a Superset erasure is still open 30 days after the user `deleted` or tenant `purge.completed` row that owed it (GDPR Article 17). It is the durable record that the target was missed. The sweep counts `openwind_superset_erasure_total{outcome="breached"}`, which raises the new critical alert `SupersetErasureBreached` (once per breach, for an hour).
+
+### Changed
+
+- An erasure with a breach marker and no completed record stays in the sweep, listed and retried (unless terminally failed), past the 90-day window, so `SupersetErasurePending25d` no longer resolves at day 90. Erasures without a marker still leave the sweep at day 90. The first sweep after this ships marks every erasure already between 30 and 90 days open; one already older than 90 days has no marker and is not picked up.
+- Migration `0169` adds two partial indexes on `admin_audit_log` for the sweep, holding only the rows it reads. With 1M `user`-typed audit rows the sweep's query fell back to a parallel seq scan and took 1214 ms per tenant per 5-minute sweep; with the index it takes 2.5 ms (index size 32 kB). Like `0167`, they are plain `CREATE INDEX`: they block writes to `admin_audit_log` for one table scan each; on a large deployment create them first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` (the same names and definitions are in the migration) and the migration becomes a no-op.
+
+## [Unreleased — minimum fire interval for schedule rules (#1044, ADR-017 Decision A2)]
+
+### Added
+
+- `SCHEDULE_MIN_INTERVAL_MINUTES` (default 60, 1 to 1380): the closest two scheduled fires of one schedule rule may be. Each fire creates a ticket, which costs far more than its execution-log row, so a rule that fired every minute (about 525,600 tickets a year) is now refused.
+
+### Changed
+
+- `POST /admin/schedule-rules`, and `PATCH` when `cronExpr` changes, answer `422` on `cronExpr` when the closest fires in a sample (the next 200 fires or 400 days) are nearer than the floor, for example `* * * * *`, `*/15 * * * *` or `0,5 * * * *`. The message names the closest gap and the minimum. A `PATCH` that leaves `cronExpr` alone is not blocked.
+- The scheduler tick thins every rule to the floor, whatever its expression: the next fire is computed from `max(tick time, scheduled slot + floor - 1 ms)`, and a catch-up window thins missed fires the same way. Rules that already fire more often than the floor keep running, at the floor, and are not paused or failed. A floor of 1 minute behaves as before.
+- **Thinning is never silent.** Whenever the floor holds a rule back, the tick logs a warning with `tenantId`, `ruleId` and how long it held the rule back (`heldMinutes`; a catch-up warning gives `thinnedSteps`), and counts `openwind_schedule_fires_thinned_total` with the `floor_minutes` in force as an attribute (`path="live"`: the next fire is later than the cron says; `path="catch_up"`: one per step of a catch-up window that dropped missed fires). A rule whose search start merely lands past the tick on the same slot is not counted.
+- `validateCronExpr` now requires exactly 5 fields separated by single spaces, so a 6-field (seconds) expression or an `@daily`-style macro is refused with a `422` that says what is expected. Neither could ever be stored: the database constraint `schedule_rules_cron_expr_five_fields` (migration `0101`) has always required 5 fields, but the API let one through to the insert, where it failed as an unexplained `500`. The check mirrors the constraint, so a doubled space is refused too.
+- **Action before upgrading:** a deployment that relies on a rule firing more often than every `SCHEDULE_MIN_INTERVAL_MINUTES` must either set the variable to that interval or accept that the rule fires at the floor. List the rules affected first: `DATABASE_URL=... pnpm --filter @platform/scheduler rules:below-floor [--floor N]` (read-only; runbook `docs/runbooks/schedule-min-interval.md`).
+
+## [Unreleased — partial index for the reporting audit retention sweep (#1190 G3)]
+
+### Changed
+
+- Migration `0167_reporting_audit_retention_index.sql` adds `admin_audit_log_reporting_created_idx`, a partial index on `admin_audit_log (created_at) WHERE action LIKE 'reporting.%'`. The reporting audit retention sweep filtered on the action after an index scan over every audit row; each batch now reads only reporting rows, in order. It is a plain `CREATE INDEX` (the migration runner wraps migrations in a transaction), so it blocks writes to `admin_audit_log` for the length of one table scan; on a large deployment create it first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` (the statement is in the migration header) and the migration becomes a no-op.
+
+## [Unreleased — reporting retention follow-ups from the #1184 review (#1190)]
+
+### Fixed
+
+- The access-log retention job now runs its two sweeps independently. A failure in one no longer skips the other, each failure is logged under its own name (`access-log detail sweep failed`, `reporting audit sweep failed`), and the job still fails afterwards so BullMQ records it. Both sweeps log a warning when they stop at their batch cap with a full last batch, which means a backlog is waiting for the next run.
+- A tenant purge now strips audit SQL text (`metadata - 'sql'`) in batches of 1000 instead of one `UPDATE` over every such row of the tenant, so one large purge no longer holds row locks on all of them at once.
+
+### Changed
+
+- The per-user erasure's switch to `tenant_purge_role` for the reporting actor pseudonym now goes through a new `@platform/db` helper, `withTenantPurgeRoleSavepoint`, instead of inline `SET LOCAL ROLE` statements.
+- The erase audit row (`resource_type: user`, `action: deleted`) now records `reportingAuditRowsPseudonymised` in its metadata, and `eraseUserFromTenant` returns the same count, as evidence for ADR-019 Stage 2 criterion 21.
+- `docker/superset/test_audit_mapping.py` removes its fake `superset` package when the module finishes, so it cannot be found by other test modules in the same process.
+
+### Documentation
+
+- `docs/runbooks/superset-erasure.md` records that audit rows written before #1184 keep raw SQL until the retention sweep, and lists the redactor's known limits.
+
+### Not included
+
+- G3 of #1190 (a partial index for the reporting retention query) needs a migration and waits until #1187 has taken its migration number.
+
+## [Unreleased — tenant default timezone, atomic roster patch, and DST calendar arithmetic (#1158, #1161, #1162)]
+
+### Added
+
+- Added `tenant_settings` table (migration `0166_tenant_settings.sql`) storing per-tenant organization configuration, with Row Level Security policies (`tenant_read` and `tenant_write`) (#1158).
+- Added `GET /admin/tenant-settings` (read-only org baseline for authenticated users) and `PATCH /admin/tenant-settings` (admin-only, IANA timezone validation, audit-logged) (#1158).
+- Added Organization settings tab in Admin UI with Default Timezone picker and mirrored i18n keys across all 11 locales (#1158).
+- Updated Schedule Rules authoring to fetch tenant default timezone on rule creation, falling back to UTC instead of hardcoded `Asia/Kolkata` (#1158).
+
+### Changed
+
+- Schedule rule default timezone for tenants without an explicit configuration changed to UTC (previously `Asia/Kolkata`). Existing tenants wishing to preserve India Standard Time should configure `Asia/Kolkata` under Organization Settings (#1158).
+
+### Fixed
+
+- Eliminated non-atomic schedule and rotation update race condition by supporting `rotationStatus` in `PATCH /admin/on-call-schedules/:id`, ensuring schedule and rotation status changes execute atomically within a single transaction (#1161).
+- Replaced fixed `DAY_MS = 86_400_000` date addition across `packages/teams/src/rotation.ts`, `apps/worker/src/oncall-rotation-worker.ts`, `apps/api/src/lib/rotation-windows.ts`, and `apps/admin-ui/src/pages/roster/index.tsx` with DST-aware calendar day arithmetic (`addCalendarDays`), preserving local wall-clock shift start/end times across daylight saving spring-forward (23h) and fall-back (25h) transitions (#1162).
+
+## [Unreleased — audit log tenant policies tolerate a reset tenant setting (#1188)]
+
+### Fixed
+
+- The tenant isolation policies on `admin_audit_log` and `admin_audit_log_daily_rollup` now read `NULLIF(current_setting('app.tenant_id', true), '')::uuid` (migration 0165). On a pooled connection that had earlier run a tenant transaction the setting reads back as `''`, and the bare `::uuid` cast threw `invalid input syntax for type uuid: ""`. The shipped access-log retention sweep fails on such a connection (reproduced); any other role-switched query that meets a row its own policy rejects is exposed to the same error. An unset or reset tenant now matches no rows instead of raising; tenant sessions are unaffected.
+- About 39 other tenant policies still use the bare cast and are tracked in #1188.
+
+## [Unreleased — Segregation of duties write-gate bypass fix (#1132)]
+
+### Security
+
+- On a workflow where any transition carries an `actor_*` rule, only a person admin (not an API key) may add a transition, re-point one, or change `allowedRoles` or `conditions` on **any** transition of that workflow (`POST` and `PATCH /workflows/:id/transitions…`, `PUT /workflows/:id/canvas`). This closes the single-edge bypass, the two-hop detour through a new step, a skip edge to a later step, and widening roles on an unruled sibling of a ruled edge (#1132).
+- Changing a workflow's initial step (`PATCH /workflows/:id` with `initialState`) is admin-only on a workflow that carries an actor rule: moving it past a ruled edge would start every new record beyond the rule. Re-sending the current value is not a change.
+- A canvas save can no longer delete a step that an actor rule names, as the standalone delete route already refused; it left the rule naming a step that no longer exists.
+- A caller who does not administer the workflow now gets `404` from create and update transition whatever the stored rule state; before, a ruled edge answered them with `403`.
+
+### Changed
+
+- Non-admin workflow admins can no longer add or re-point transitions, or change who may take any transition, on a workflow that carries an actor rule. Adding a step alone, editing labels, requiresComment/requiresFields and deleting an unruled transition stay open to them, and a workflow with no actor rule is unchanged.
+- Still not covered, as documented in `docs/specs/segregation-of-duties.md` §K: a concurrent edit (the check reads the stored rule without a row lock), module and plugin install and seed paths, and self-loop transitions.
+
+## [Unreleased — Superset erasure hygiene checks (#1140)]
+
+### Changed
+
+- Finished Superset erasure jobs, whose payload names the person being erased, are now removed on a schedule: the `superset-erasure-reconcile` sweep (every 5 minutes, in any erasure mode) removes failed jobs more than 24 hours after they failed and completed jobs more than 1 hour after they completed (`cleanSupersetErasureFinishedJobs`). BullMQ's own `removeOnFail.age` (lowered from 7 days to 24 hours in both queue configurations) and `removeOnComplete.age` only trim when another job in the same queue finishes, so neither was a bound by itself; they stay as a second line (ADR-019 Stage 2 criterion 15, #1140).
+
+### Security & Privacy
+
+- Superset process logs hold less personal data. The gunicorn access log no longer carries the query string (both compose files set `GUNICORN_CMD_ARGS` to method, path, status and duration), a failed audit write logs the exception type and no longer its SQL parameters, and every failure log in the Superset config is type-only with the file and line it was raised at (the erasure endpoint, the user and tenant lookups), because a traceback carries the bound parameters, which can be a subject id. Sign-in warnings log the opaque Zitadel subject instead of `preferred_username` or an email, and a logging filter on Flask-AppBuilder's `security.manager` and `security.sqla.manager` loggers replaces the values in its own sign-in and user-management errors (the whole `userinfo` dict, the username, an email, a failed `add_user`'s text) with `[REDACTED]`. Container logs are rotated by size (`json-file`, 5 × 10 MB); that bounds their volume, not their age.
+
+### Added
+
+- `docs/runbooks/superset-erasure.md`: a corrected enumeration of every user-removal path with the code it was read from (ADR-019 criterion 16), watched by a best-effort tripwire, `apps/worker/src/superset-erasure-removal-paths.test.ts`, that matches the removal identifiers (an alias, a method call and a re-export count) and fails when a new file mentions them; it adds a platform-admin path marked not yet confirmed and records that a user removed directly in the Zitadel console is not covered; recovery of a failed job now points at the audit log, which outlasts the queue; the process-log and export-file sections state what is confirmed from code and config and mark what is **not yet confirmed** on a running instance, with the commands to confirm it.
+- A promtool case showing `SupersetErasureJobFailedInQueue` resolves when the failed job is removed.
+
+## [Unreleased — redact audited SQL literals, pseudonymise actor, and cap reporting retention (#1139)]
+
+### Security & Privacy
+
+- Redacted string, numeric, hex and scientific literals and comment bodies from SQL statements before `reporting.*` audit rows are recorded in `admin_audit_log`, preserving statement structure and identifiers (ADR-019 Stage 2 criterion 11, #1139). The redactor fails closed: an unterminated string, dollar-quote, quoted identifier or block comment is redacted to the end of the statement. A backslash escapes a quote only inside `E'...'`, and block comments nest, as in Postgres.
+- `sql_hash` is now a fingerprint of the redacted, whitespace-normalised statement, not of the raw SQL, so it cannot be used to test guesses against redacted values; statements that differ only in a literal or comment share a hash (#1139).
+- On user erasure, `reporting.*` rows for that user in that tenant get one random `pseudonym:<32 hex>` actor, set via `tenant_purge_role`. It is not derived from the user id, so it cannot be re-identified from the user's other audit rows or linked across tenants (ADR-019 Stage 2 criterion 12, #1139). Rows where the user appears only as the acting person keep their own `actor_id`.
+- Ensured tenant purge strips SQL text from audit rows (`metadata = metadata - 'sql'`) (ADR-019 Stage 2 criterion 13, #1139).
+- Introduced a retention cap for `reporting.*` rows (`REPORTING_AUDIT_RETENTION_DAYS`, default 90, allowed range 30–90), swept in batches via the narrow `reporting_audit_retention_role` (migration 0164, ADR-019 Stage 2 criterion 14, #1139). The role's policies only expose rows older than 30 days, including for a session that had `app.tenant_id` set before switching role (a restrictive policy carries the bound), so it cannot delete recent reporting audit evidence. The 90-day ceiling exists because the access-log sweep deletes every `admin_audit_log` row older than 90 days.
+
+## [Unreleased — on-call roster partial-save handling (#1161)]
+
+### Fixed
+
+- Editing a repeating on-call roster no longer leaves the repeat toggle out of sync when the window saves but the repeat change fails: the roster reloads to the persisted state and the form stays open with a retry message (#1161).
+
+## [Unreleased — lazy-load non-English admin-ui locales (#1120)]
+
+### Changed
+
+- Non-English locale bundles are now separate on-demand chunks (`loadLocale` in `apps/admin-ui/src/i18n.ts`) instead of one all-locales chunk preloaded on every page load. Initial-load JS drops from about 431 kB to 205 kB gzip; the entry chunk is unchanged. Only English is bundled up front, and a saved non-English language is loaded before first render (#1120, #200).
+
+## [Unreleased — Superset erasure monitoring follow-ups from the #1182 re-review (#1195)]
+
+### Changed
+
+- The Superset erasure age gauge no longer carries a subject label. `openwind_superset_erasure_unreconciled_age_seconds{tenant_id, subject_hash}` is replaced by `openwind_superset_erasure_oldest_open_age_seconds{tenant_id}`, the age of each tenant's oldest open erasure, and `SupersetErasurePending7d` and `SupersetErasurePending25d` read it. The old gauge kept publishing a pseudonymous identifier of an erased person at `0` on every scrape until the process restarted. The alerts now name only the tenant; runbook step 1 gives the audit-log query that lists the tenant's open erasures. The Redis snapshot cap now always keeps each tenant's oldest entry, so a tenant cannot be pushed out by older entries elsewhere.
+- The reconcile sweep now also covers tenants in their deletion grace period (status `deleted`), so their open user erasures keep their alerts and retries until the purge completes.
+
+### Fixed
+
+- A user who is removed, re-invited and removed again is no longer hidden by the first episode's `superset_erasure.completed` or terminal `superset_erasure.failed` row. A sibling row now only counts for a `deleted` row that is not newer than it.
+
+## [Unreleased — define and monitor Superset erasure completion target (#1141)]
+
+### Added
+
+- The 30-day completion target for Superset erasures (GDPR Article 17: a `superset_erasure.completed` row within 30 days of the user `deleted` or tenant `purge.completed` row) is written down in `docs/runbooks/superset-erasure.md`, with the escalation steps.
+- Two alerts on the age of an open erasure, `SupersetErasurePending7d` (warning) and `SupersetErasurePending25d` (critical, the Day-25 escalation). They read the new gauge `openwind_superset_erasure_unreconciled_age_seconds{tenant_id,subject_hash}`, whose value is the age of the audit row, so a missed sweep, a failed tenant sweep or a Prometheus restart delays an alert but cannot reset it. They name the tenant and the pseudonymous subject hash, never a raw subject.
+- The reconcile sweep now covers tenant `purge.completed` rows as well as user deletions, looks back **90 days** (was 7), reads oldest first, and lists an erasure until it completes, so it does not drop out at day 30. A terminally failed erasure is still listed, and is still not re-queued. A completed tenant erasure closes that tenant's earlier pending user rows.
+- The first full-mode sweep after Stage 2 is enabled re-checks every tenant purge of the last 90 days (purge rows have no Stage 2 marker). Superset erasure is idempotent, so this is a one-off burst of `reconciled` counts; it is intended and documented in the runbook.
+
+### Changed
+
+- `openwind_superset_erasure_unreconciled_older_than_1h` is again one unlabelled series holding the true count, so `SupersetErasureUnreconciled` and its `{{ $value }}` read the real number; its text now says erasures (user deletions or tenant purges).
+- `@platform/redis`: `writeSupersetUnreconciled(count, entries)` replaces `writeSupersetUnreconciledCount` and `writeSupersetUnreconciledEntries`. It writes both keys in one `MULTI`, de-duplicates a subject, and keeps the oldest 100 entries. Each entry now carries the audit row's `createdAt`. The reader validates the payload and returns `null` for an older or malformed one.
+- A tenant whose sweep fails in a round keeps its previous entries, and the published count never drops below the previous one; with no previous snapshot nothing is published that round. Terminally failed rows are read apart from rows that still need a retry, so they cannot fill the 500-row batch.
+
+### Fixed
+
+- The OpenTelemetry SDK keeps exporting an observable gauge series at its last value after the callback stops reporting it. A per-erasure series would therefore have stayed at its last age after the erasure completed, and an alert on it could not clear until a restart. The age gauge reports an erasure that leaves the list once as `0`.
+- A reconcile sweep that runs outside `full` mode (a stale Superset self-check, or `SUPERSET_DEPLOYMENT=off`) no longer publishes an empty snapshot. That used to zero every erasure age series and resolve the pending alerts while erasures were still open. The last snapshot is kept, retries stay paused, and the worker logs a warning with the pending count.
+
+## [Unreleased — reconcile unqueued Superset user erasures (#1138)]
+
+### Fixed
+
+- Made per-user Superset erasure durable by adding a repeatable worker reconciliation sweep (`superset-erasure-reconcile`, every 5 minutes) over `deleted` user audit rows lacking Superset erasure completion (#1138).
+- Automatically re-enqueues unqueued erasures caused by Redis failures, API restarts between commit and enqueue, or unverified self-check states, eliminating manual shell workarounds.
+- Stored `wasMember` in user deletion audit row metadata (`metadata: { userId, wasMember }`) to bound out pre-Stage-2 rows.
+- Added telemetry metric `openwind_superset_erasure_total{outcome="reconciled"}` and observable gauge `openwind_superset_erasure_unreconciled_older_than_1h` with Prometheus alert `SupersetErasureUnreconciled`.
+
+## [Unreleased — batch queries in on-call rotations list (#1163)]
+
+### Performance Improvements
+
+- Eliminated N+1 queries in `GET /admin/on-call-rotations` by batching `loadTeamMemberIdsBatch` and `loadPreviousHoldersBatch` across distinct teams and rotations (#1163).
+
+## [Unreleased — i18n extraction for remaining admin-ui screens (#1119, #200)]
+
+### Added
+
+- Extracted remaining hardcoded strings across modules (`modules.tsx`) and shared component suite (`notification-bell.tsx`, `transition-modal.tsx`, `field-input.tsx`, `entity-ref-picker.tsx`, `user-ref-picker.tsx`, `file-attachment.tsx`, `user-picker.tsx`, `severity-tag.tsx`, `coverage-gap-badge.tsx`, `origin-tag.tsx`, `notification-failure-badge.tsx`) into `common` i18n namespace keys (#1119, #200).
+- Mirrored newly added keys across all 11 supported locales (`bn`, `de`, `en`, `es`, `fr`, `hi`, `it`, `kn`, `mr`, `ta`, `te`) maintaining 100% key parity.
+
+## [Unreleased — i18n Phase 2 remaining strings extraction (#200)]
+
+### Added
+
+- Extracted all user-facing strings across API Keys (`create.tsx`, `detail.tsx`, `edit.tsx`, `key-reveal.tsx`, `status.ts`), Platform Admin (`activity-timeline.tsx`, `create-sandbox-modal.tsx`, `dashboard.tsx`, `edit-branding-dialog.tsx`, `extend-trial-dialog.tsx`, `format.ts`, `login.tsx`, `mfa.tsx`, `otp-verification.tsx`, `sandbox-detail-panel.tsx`, `sandbox-row-actions.tsx`, `sandboxes-table.tsx`), Roster (`roster/index.tsx`), and Schedule Rules (`schedule-rules/index.tsx`, `detail.tsx`) into `common` i18n namespace keys (#200).
+- Mirrored 328 keys per locale across all 11 supported locales (`bn`, `de`, `en`, `es`, `fr`, `hi`, `it`, `kn`, `mr`, `ta`, `te`) with 100% key parity.
+
+## [Unreleased — on-call rotation sweeper due filter (#1122)]
+
+### Performance Improvements
+
+- Filter on-call rotations swept by the background worker tick to only those due for advance planning or with a window starting within the notice lead, avoiding full table scans on large rotation tables (#1122).
+- Added migration 0163: column-level `SELECT (rotation_id, starts_at, deleted_at)` on `on_call_schedules` for `oncall_rotation_sweeper`.
+
+## [Unreleased — i18n extraction for record and workflow screens (#200)]
+
+### Added
+
+- Extracted all user-facing strings across Record Details (`record-detail.tsx`), Record Creation (`record-create.tsx`), Workflow Builder (`workflow-canvas.tsx`), and Workflow Kanban / Records (`workflow-records.tsx`) into `common` i18n namespace keys (#200).
+- Mirrored all newly added keys across all 11 supported locales (`bn`, `de`, `en`, `es`, `fr`, `hi`, `it`, `kn`, `mr`, `ta`, `te`) with 100% key parity.
+
+## [Unreleased — organisation login link and branding]
+
+### Added
+
+- A sandbox organisation has its own login link, `/login?org=<key>`, where the key is 16 random hex characters
+  (never the organisation's name). The login page shows that organisation's name and logo before anyone signs
+  in, through a public, rate-limited lookup that returns only the name and logo. A platform admin sees and
+  can copy the link from the sandbox list and detail panel. A key that matches no sandbox shows a plain login
+  page with no brand.
+- Migrations 0161 and 0162: `tenants.login_key` (unique, format-checked, filled in for existing sandboxes) and
+  the column-level grants that go with it.
+
+### Changed
+
+- A person who signed in through their organisation's own link is sent back to that link after signing out, an
+  idle logout or an expired session, not to the generic `/login`. The key is remembered in the browser only,
+  checked as 16 lowercase hex characters on every read and write, and ignored if storage fails.
+
+## [Unreleased — i18n Phase 2C builder and wizard string extraction (#1096)]
+
+### Added
+
+- Extracted all remaining hardcoded UI strings from Entity Types (`detail.tsx`, `instance-create.tsx`, `instance-detail.tsx`), Automations Wizard (`wizard.tsx`, `step-actions.tsx`, `step-conditions.tsx`, `step-trigger.tsx`, `step-save.tsx`, `step-ticket-template.tsx`), and Workflows (`create.tsx`, `detail.tsx`) into `common` i18n namespace keys (#1096).
+- Mirrored all newly added keys across all 10 non-English stub locales (`hi`, `mr`, `bn`, `ta`, `te`, `kn`, `fr`, `de`, `it`, `es`) with 100% key parity enforced by `locale-completeness.test.ts`.
+- Added missing `i18n.js` test imports to test files rendering translated components.
+- Configured Vite `manualChunks` for `/locales/` to keep the main entry chunk size under the strict 215 kB gzip limit.
+
+## [Unreleased — font range & language gate (#1092, #1110)]
+
+### Added
+
+- `TRANSLATED_LANGUAGES` constant gating the language switcher so untranslated locales (currently all non-English stubs) display a localized "Coming soon" pill badge and are disabled until full translations are ready (#1110).
+- Restored Google Fonts Indic `@import` font delivery with full glyph coverage (#1092). Google Fonts CSS API natively partitions font files into unicode-range subsets, ensuring on-demand download only when Indic glyphs are present.
+- Unit tests for the Settings Language tab (`settings.test.tsx`) and Refine `i18nProvider` (`i18n-provider.test.ts`) (#1110).
+- Extended `locale-completeness.test.ts` to assert translation coverage thresholds for enabled languages.
+
+### Changed
+
+- Stored language selections for untranslated locales (e.g. from earlier sessions) silently fall back to 'en' until translations are completed (#1110).
+
+## [Unreleased — Superset erasure enablement check (#1137)]
+
+### Added
+
+- `SUPERSET_DEPLOYMENT` (`off` default, `on`): says whether an install runs Superset. Read by the API and the
+  worker. `off`: no Superset is expected, the self-check records `skipped`, a user erase answers `disabled`,
+  a tenant purge does not wait on Superset, nothing alerts and no other Superset variable is needed. `on`:
+  the self-check is mandatory and erasure fails closed (see Changed).
+- Superset `GET /openwind/erasure/status` (service account only) reports whether Stage 2 and erasure are on
+  there. A worker BullMQ repeatable job (queue `superset-erasure-selfcheck`, fixed job id, one run per
+  interval however many worker replicas) compares it with the local setting, runs a no-op smoke erase for a
+  synthetic tenant, and records the result in Redis. New settings `SUPERSET_SELFCHECK_INTERVAL_MINUTES`
+  (default 15) and `SUPERSET_SELFCHECK_TTL_MINUTES` (default 30, at least twice the interval). New metrics
+  `openwind_superset_erasure_selfcheck_total{outcome}` and `openwind_superset_erasure_config_mismatch`; new
+  alerts `SupersetErasureConfigMismatch` and `SupersetErasureSelfcheckFailing`; `SupersetErasureFailed` also
+  covers `outcome="unverified"`.
+- API: `DELETE /users/:userId` can answer `superset.status: "unverified"` (additive enum value, HTTP 200). It
+  also writes a `superset_erasure.failed` audit row (existing action, no migration) with
+  `metadata.status: "unverified"` for the reconciler (#1138).
+
+### Upgrade note
+
+- **Existing deployments that run Superset must set `SUPERSET_DEPLOYMENT=on`** on `ow-backend` and `ow-worker`.
+  `docker-compose.prod.yml` now defaults it to `on` for both; with `docker-compose.yml` and the `reporting`
+  profile, set it in `.env`. Left at `off`, the worker's self-check still notices a Superset that reports
+  Stage 2 on (a `mismatch` alert) and erasure still runs in full, but a Stage 1 install would flush nothing.
+- `SUPERSET_ERASURE_ENABLED` is removed from the settings: it is ignored, and the API and worker log a startup
+  warning if it is still set. Remove it. Installs without Superset need nothing: `off` is the default.
+- An `SUPERSET_OAUTH_CLIENT_ID` set while `SUPERSET_DEPLOYMENT` is `off` logs a startup warning. The id no
+  longer decides whether erasure is enabled; with the deployment `on` it only tells Stage 2 from Stage 1.
+
+### Changed
+
+- Erasure fails closed when Superset's Stage 2 state cannot be confirmed (deployment `on` only). A user erase
+  with the local mode "cache-only" and no fresh self-check answers `unverified` (200, admin-ui warning)
+  instead of "Superset holds no account"; the tenant purge job fails and retries instead of completing. When
+  Superset reports Stage 2 on, user erase, tenant purge and the cache flush run in full even if this service
+  has the flag `off` or no `SUPERSET_OAUTH_CLIENT_ID`.
+- The Superset cache flush with the flag `off` is logged at info instead of warn.
+
+## [Unreleased — org chart and idle logout]
+
+### Changed
+
+- The org chart opens fully expanded for an organisation of 60 people or fewer. Before, it showed only the
+  first three levels, so a chain of managers hid most people behind collapsed cards.
+- A signed-in session now logs out after 15 minutes of inactivity by default (was 5).
+  `VITE_IDLE_LOGOUT_TIMEOUT_MINUTES` still overrides it.
+
+## [Unreleased — recurring on-call rotation]
+
+### Added
+
+- A roster can repeat every 3 to 90 days. The roster modal has a "Repeat every N days" option; a worker
+  then creates each next window by itself, moving primary and backup to the next people on the team
+  (wrapping, and never the same person twice). A manual window that overlaps the next one stops the
+  rotation and shows why, instead of being overwritten, and it resumes once the overlap is cleared.
+- The people taking over are told once, in the app and by email, when their window starts within two days.
+- The roster page shows which windows belong to a repeating roster and has a panel with the cycle, status,
+  next window and who is next, with stop, resume and end-date controls. Stopping keeps every window.
+  New endpoints: `/admin/on-call-rotations` (list, patch, delete = stop).
+- Upcoming windows of a running roster show on the roster calendar as a light, dashed preview; clicking one
+  opens a read-only view.
+
+### Changed
+
+- All repeating-roster controls moved into the roster edit modal: a Repeat automatically checkbox, pause and
+  resume, delete with a clear warning, and a choice to keep or change this window's end when repeat is turned
+  off. Round green, yellow and red buttons (save, pause, delete) sit at the bottom right.
+- Pausing a roster removes the windows that have not started, so another roster can use that time; only one
+  roster runs per team, so a paused roster cannot be resumed once another is active.
+- A window's end is calculated from its start and the cycle length. A window that is running can have its end
+  moved; editing a repeating window's length updates the roster's cycle and the next window.
+- A person can be on only one team at a time, enforced by the database as well as the API, so two admins
+  saving at once cannot put someone on two teams. The team member picker is a searchable multi-select that
+  lists only people not on another team.
+
+## [Unreleased — schedule rules page]
+
+### Changed
+
+- New schedule rules default to India time (Asia/Kolkata) instead of UTC. Existing rules keep the zone they
+  were saved with.
+- The rule list uses round icon buttons (pause or resume, edit, delete). Pausing and deleting now ask for
+  confirmation first, and the warning says what happens to missed fire times and to records already created.
+  Resuming has no warning.
+
+### Removed
+
+- The Archive button on the rule list. Pausing a rule does the same job. The API still accepts the archived
+  status, and rules archived earlier still show.
+
+## [Unreleased — module catalog sync (#1079)]
+
+### Fixed
+
+- The module catalog (`modules`, which drives the Templates page and which modules new tenants
+  get automatically) is now written by `pnpm db:migrate` / the `bootstrap` container as
+  `migration_user`, on every run, instead of by the API at runtime. Since migration 0061 the API
+  role could not write it, so a fresh database stayed empty and catalog changes never applied.
+  The admin visibility toggle works again (migration 0159, column-scoped grant on `is_visible`).
+
+### Changed
+
+- **Operators must run the migration step** (`pnpm db:migrate`, or `docker compose --profile
+bootstrap up bootstrap`) on a fresh database and after any change to the catalog. The API now
+  exits non-zero at startup, with a message naming that step, when the catalog is empty.
+- Removed `POST /modules/seed`, the "Seed Templates" button and the empty-registry auto-seed.
+  `pnpm seed:demo` and `pnpm reset:data` need `MIGRATION_DATABASE_URL` and re-sync the catalog.
+
+## [Unreleased — migration 0158 fresh install (#1153)]
+
+### Fixed
+
+- Migration 0158 (`access_log_retention_role`) no longer stops a from-scratch migrate as the
+  non-superuser `migration_user`. The unconditional `ALTER ROLE` is replaced by an attribute check that
+  raises on a pre-existing role with unsafe attributes (and repairs it only for a superuser). Edited in
+  place; databases that already applied 0158 are unaffected.
+
+## [Unreleased — OTel/Sentry upgrade (#793)]
+
+### Security
+
+- Upgraded `@sentry/node` to 10.x and removed an unused OTel 1.x metrics dependency, clearing
+  GHSA-8988-4f7v-96qf (OTel core baggage memory) and GHSA-qqmp-wf37-98f9 (DB username in spans).
+  Sentry PII (`sendDefaultPii: false`) is now pinned explicitly; tracing stays off.
+- Stopped Sentry adding `sentry-trace` and `baggage` headers (which carry the DSN public key) to
+  outbound HTTP calls to connectors, webhooks and partners (`tracePropagationTargets: []`).
+
+## [Unreleased — Superset production config (#1142)]
+
+### Fixed
+
+- Production compose now requires `SUPERSET_SERVICE_ACCOUNT_PASSWORD` for `ow-worker` and passes it
+  `SUPERSET_INTERNAL_URL` and `SUPERSET_SERVICE_ACCOUNT_USER`, so GDPR erasure jobs no longer retry for
+  about 26 hours against a worker that cannot log in to Superset. The Superset erasure runbook lists
+  the four OpenBao paths to set when Stage 2 is enabled.
+
+### Upgrade note
+
+- Add `SUPERSET_SERVICE_ACCOUNT_PASSWORD` to `openwind/<env>/worker` in OpenBao before deploying this
+  compose file, even with reporting off, or `ow-worker` refuses to start (exit 78).
+
+## [Unreleased — access-log retention role (#1131)]
+
+### Fixed
+
+- The daily access-log retention job could not delete from `admin_audit_log` under the default
+  stack (the worker runs as `app_user`, which is append-only there). Added a narrow
+  `access_log_retention_role` (migration 0158) that the sweep switches into; `app_user` gains no
+  new privileges.
+
+## [Unreleased — Sentry free-text scrubbing (#1149)]
+
+### Security
+
+- Sentry events and `@platform/logger` now share one scrubbing module (`packages/logger/src/redact.ts`).
+  Besides key-based redaction, string values (message, exception values, breadcrumbs, `extra`,
+  `contexts`, `tags`) are scrubbed for email addresses, bearer/JWT tokens and `key=value` secrets.
+- Sentry events no longer carry `user.ip_address`, `server_name`, `request.data`, the request query
+  string or stack-frame source context lines.
+  Free-text IP addresses inside messages are not scrubbed.
+- The logger now also redacts one level of nested sensitive keys, and scrubs the log message and
+  top-level string fields. Its redaction marker is `[REDACTED]` (was pino's `[Redacted]`).
+
+## [Unreleased — multi-lingual support Phase 1 (#200)]
+
+### Added
+
+- 11-language i18n infrastructure: English (default) + Hindi, Marathi, Bengali, Tamil, Telugu,
+  Kannada, French, German, Italian, Spanish. Language preference is stored in `localStorage`
+  (`ow:language`) and validated against the supported list on every read — unrecognised or
+  injected values silently fall back to English.
+- Language selector tab in Settings (available to all users, not admin-only). The active
+  language is reflected on `document.documentElement.lang` for screen readers.
+- Noto Sans + Noto Sans Devanagari loaded via Google Fonts with `unicode-range` blocks so
+  Indic-script fonts (~1.5 MB) download only for users who need them.
+- Refine `i18nProvider` wired in `App.tsx` (`translate`, `changeLocale`, `getLocale`).
+- Locale-completeness CI test — fails if any non-English `common.json` is missing a key
+  present in the English baseline.
+
+### Changed
+
+- `analytics.tsx` `getTodayLabel` and `dashboard.tsx` `formatDueDateLong` now read the active
+  locale from `useLocale()` instead of hardcoding `"en-IN"`.
+
+## [Unreleased — erase a user from the Users page (#728)]
+
+### Added
+
+- Admins can erase a user from the Users page (`DELETE /users/:userId`, the existing GDPR erasure).
+  The Erase button never shows on the admin's own row. A confirmation dialog asks them to type the
+  user's name before Erase is enabled; afterwards the user leaves the list and a toast reports the
+  result, including the API's sentence about Superset when it sends one (#1100). A failed erasure
+  keeps the user and shows the error; when only the sign-in removal failed (`SIGN_IN_NOT_REMOVED`,
+  #1100) it says "Erase incomplete" and that erasing again retries it.
+- `ConfirmDeleteDialog` takes an optional `typeToConfirm` for deletes that cannot be undone, and
+  the admin-ui has a toast (`showToast`, mounted once in `App.tsx`).
+
+## [Unreleased — on-call teams with members]
+
+### Added
+
+- A team can now hold an ordered list of members. The team page builds a team from org users, shows
+  who is on it in rotation order, and lets an admin add, remove and reorder members
+  (`PUT /admin/teams/:id/members`; `memberUserIds` on team create). Removing a member, erasing a user
+  or deleting a team closes the order up so it has no gaps.
+- A team's members are included in the personal-data export.
+- Saving a team's members answers 409 when someone left the team between the eligibility check and the write, instead of saving a person who was never checked.
+
+### Changed
+
+- The on-call roster modal picks the team first, then offers only that team's members for primary,
+  backup and escalation manager. The API enforces the same rule for new and changed roles. A team with
+  no members keeps the old behaviour, and an existing window that names a former member stays editable.
+
+## [Unreleased — Superset erasure runs automatically (#728)]
+
+### Security
+
+- `DELETE /users/:userId` now erases only a person of the admin's own organisation (signed in, or
+  in the organisation's Zitadel users). Any other id gets 404 and nothing is touched. Before, the
+  Zitadel login of any user id was deleted, including one from another organisation.
+- An admin can no longer erase their own account (403), and each admin may send at most 10 erase
+  requests a minute (429 with `Retry-After`).
+
+### Fixed
+
+- When the user's data is erased but their Zitadel sign-in cannot be removed, the erase now answers
+  502 (`SIGN_IN_NOT_REMOVED`) instead of success, so the admin knows the person can still sign in;
+  erasing again retries it. A sign-in that is already gone counts as removed.
+
+### Added
+
+- Erasing a user, or purging a tenant, now also erases their data from Superset's own database
+  when Superset Stage 2 is on. A `superset-erasure` worker job calls Superset's erase endpoint
+  until it finishes and retries for about 26 hours (1 minute up to 1 hour apart) if Superset is
+  down. Migration `0156_superset_erasure_audit_actions` adds the audit actions
+  `superset_erasure.completed` and `superset_erasure.failed`; each is written by the system with the
+  same tenant and resource id as the platform's own erase row, and holds counts only.
+- `SUPERSET_OAUTH_CLIENT_ID` (empty counts as unset) and `SUPERSET_ERASURE_ENABLED` (default
+  `true`) for `ow-backend` and `ow-worker`. With Stage 2 off the erasure only flushes Superset's
+  cache, or does nothing (and logs a warning) when `SUPERSET_ERASURE_ENABLED=false`; with Stage 2 on
+  it cannot be turned off.
+- A user's Superset data is erased only when they were a member of the erasing admin's tenant.
+  `ow-worker` now receives `SUPERSET_INTERNAL_URL`, `SUPERSET_SERVICE_ACCOUNT_USER` and
+  `SUPERSET_SERVICE_ACCOUNT_PASSWORD`, as `ow-backend` does.
+- `SupersetErasureFailed` alert (an erasure spent every retry, or could not be queued at all:
+  `outcome="not_queued"`; a tenant purge then fails and retries so it is queued again),
+  `SupersetErasureJobFailedInQueue` (a
+  failed job is waiting in the queue, which also catches a job BullMQ failed after it stalled) and the
+  [Superset erasure runbook](docs/runbooks/superset-erasure.md). Production needs the Stage 2 client
+  id and the service account password at the API's and worker's own settings; see the runbook.
+
+## [Unreleased — org-view follow-ups (#1072)]
+
+### Changed
+
+- The dashboard now uses a cheap report-availability probe and loads the full Org View only when
+  selected, avoiding the subtree and ticket queries on ordinary My View loads.
+- Org and subordinate dashboards now warn when their totals are calculated from the newest 2,000
+  matching tickets, instead of silently presenting capped counts as complete.
+- Invalid org-directory rows without an auth-provider user id no longer appear as team members or
+  authorize subordinate dashboard access.
+
 ## [Unreleased — configurable platform-admin MFA timings (#929)]
 
 ### Added

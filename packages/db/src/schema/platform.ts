@@ -43,6 +43,10 @@ export const tenants = pgTable("tenants", {
   trialEndsAt: timestamp("trial_ends_at", { withTimezone: true }),
   /** Zitadel user id of the platform_admin who created this sandbox. NULL for real tenants. */
   createdByPlatformAdmin: text("created_by_platform_admin"),
+  /** Sandbox header logo: a png/jpeg/webp data URL (CHECK in migration 0155), never SVG. NULL for real tenants. */
+  logo: text("logo"),
+  /** The sandbox's login link is /login?org=<login_key> (R13): 16 random hex characters, unique, set at creation, never changed. NULL for real tenants (CHECK, migration 0162). */
+  loginKey: text("login_key").unique(),
   createdAt: timestamp("created_at", { withTimezone: true })
     .defaultNow()
     .notNull(),
@@ -397,6 +401,11 @@ export const adminAuditLog = pgTable(
       t.createdAt,
     ),
     createdAtIdx: index("admin_audit_log_created_at_idx").on(t.createdAt),
+    // Migration 0167 (#1190 G3): serves the reporting audit retention batch query. The predicate
+    // must stay textually equal to the sweep's `action LIKE 'reporting.%'` for the planner to use it.
+    reportingCreatedIdx: index("admin_audit_log_reporting_created_idx")
+      .on(t.createdAt)
+      .where(sql`${t.action} LIKE 'reporting.%'`),
   }),
 );
 
@@ -454,6 +463,29 @@ export const platformSettings = pgTable("platform_settings", {
     .defaultNow()
     .notNull(),
   updatedBy: text("updated_by"),
+});
+
+/**
+ * tenantSettings — per-tenant organization configuration (#1158).
+ * Tenant-scoped with RLS (see migration 0166_tenant_settings.sql).
+ * One row per tenant (tenantId is primary key and foreign key to tenants.id).
+ */
+export const tenantSettings = pgTable("tenant_settings", {
+  tenantId: uuid("tenant_id")
+    .primaryKey()
+    .references(() => tenants.id, { onDelete: "cascade" }),
+  /**
+   * Default IANA timezone for the tenant (e.g. "Asia/Kolkata", "Europe/Berlin", "UTC").
+   * Nullable: when NULL, features that read this setting (like the Schedule Rules
+   * create modal) fall back to neutral "UTC".
+   */
+  defaultTimezone: text("default_timezone"),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
 });
 
 /**

@@ -19,6 +19,7 @@ repo's compose file (there isn't one).
 
 - [Local development](#local-development)
   - [Running DB-backed tests locally](#running-db-backed-tests-locally)
+- [Adding users](#adding-users)
 - [Production deployment (HTTPS)](#production-deployment-https)
   - [Production hardening checklist](deployment-hardening.md)
 - [What setup does — step by step](#what-setup-does--step-by-step)
@@ -196,9 +197,10 @@ runs whenever `DATABASE_URL` is set. To prove the lock holds under PgBouncer tra
 create and drop its scratch table.
 
 **Node version.** CI runs Node 22. On Node 25 and later, Node's own `localStorage` global
-replaces jsdom's, and `oidc-client-ts` breaks in `admin-ui` tests (for example,
-`src/pages/reporting.test.tsx` fails with `Cannot read properties of undefined (reading
-'getItem')`). Use Node 22, or set `NODE_OPTIONS=--no-webstorage` for test runs.
+replaces jsdom's (`Cannot read properties of undefined (reading 'getItem')`). The `admin-ui`
+vitest config passes `--no-webstorage` to its test workers on those versions (#1189), so
+`pnpm test` works on any supported Node. If you run jsdom some other way on Node 25 or later and
+see that error, use Node 22 or set `NODE_OPTIONS=--no-webstorage`.
 
 **Clean up** throwaway databases when you're done:
 
@@ -207,6 +209,35 @@ docker exec ow-database psql -U platform -d platform -Atc \
   "select 'DROP DATABASE \"'||datname||'\";' from pg_database where datname like 'platform_test_%'" \
   | docker exec -i ow-database psql -U platform -d platform
 ```
+
+---
+
+## Adding users
+
+OpenWind does not currently create users from its admin UI. An organisation administrator creates
+each user in the Zitadel console first; after the user can sign in, OpenWind reads their identity
+and access from Zitadel.
+
+1. Sign in to the Zitadel console as an organisation administrator.
+2. Switch to the organisation that matches the OpenWind tenant or sandbox the user should join.
+   Creating the user in the wrong organisation will not give them access to the intended tenant.
+3. Open **Users**, choose **New**, and enter the user's first name, last name, and email address.
+4. Choose the email-verification behavior:
+   - Select **Email verified** (sometimes shown as **Already verified**) when the address is already
+     trusted and the user should not complete email or OTP verification on first sign-in.
+   - Leave it unselected when Zitadel should send the user a verification code.
+5. Save the user, then configure the sign-in method required by your organisation's policy. This
+   might be an initial password, an invitation, or a password-reset link sent by Zitadel.
+6. If the deployment requires explicit application access, give the user the appropriate OpenWind
+   project grant or role.
+7. Send the user the organisation's OpenWind login link. After their first successful sign-in,
+   they appear in OpenWind with the access supplied by Zitadel.
+
+The console URL, project name, roles, and sign-in policy depend on the deployment. Do not copy
+credentials or environment-specific values from another environment when following this procedure.
+
+Creating users directly from the OpenWind admin UI would require a separate integration with the
+Zitadel management API and is not part of the current workflow.
 
 ---
 
@@ -383,29 +414,30 @@ integration store, not `.env`, so they're never in this repo's environment surfa
 All variables are validated by Zod in `packages/config/src/env.ts`. The app
 refuses to start if any required variable is missing or malformed.
 
-| Variable                              | Written by        | Purpose                                                                         |
-| ------------------------------------- | ----------------- | ------------------------------------------------------------------------------- |
-| `DATABASE_URL`                        | `.env.example`    | App connection via PgBouncer (transaction mode, required for RLS)               |
-| `MIGRATION_DATABASE_URL`              | `.env.example`    | Direct Postgres for DDL — bypasses PgBouncer                                    |
-| `DATABASE_DIRECT_URL`                 | `.env.example`    | Direct Postgres as `app_user` for advisory locks (#752)                         |
-| `DATABASE_LOCK_POOL_MAX`              | `.env.example`    | Direct lock pool size per process (default 5); counts toward `max_connections`  |
-| `ZITADEL_MASTERKEY`                   | `setup.sh`/`.ps1` | Zitadel's own encryption key — generated once, reused on re-run                 |
-| `ZITADEL_ADMIN_PASSWORD`              | `setup.sh`/`.ps1` | Password for `owZitadelAdmin@openwind.local` — generated once, reused on re-run |
-| `ZITADEL_ISSUER`                      | bootstrap         | OIDC issuer URL — must match JWT `iss` claim exactly                            |
-| `ZITADEL_AUDIENCE`                    | bootstrap         | Project ID — must match JWT `aud` claim                                         |
-| `ZITADEL_OIDC_CLIENT_ID`              | bootstrap         | Frontend OIDC client (public client, PKCE — no secret in normal operation)      |
-| `ZITADEL_OIDC_CLIENT_SECRET`          | bootstrap         | Empty for the frontend app (registered as a public/PKCE client)                 |
-| `ZITADEL_INTROSPECTION_CLIENT_ID`     | bootstrap         | Token introspection service account                                             |
-| `ZITADEL_INTROSPECTION_CLIENT_SECRET` | bootstrap         | Token introspection secret                                                      |
-| `ZITADEL_KEY_JSON`                    | bootstrap         | Base64 machine key for M2M API calls                                            |
-| `VITE_ZITADEL_ISSUER`                 | bootstrap         | Same issuer, prefixed for Vite (browser-accessible)                             |
-| `VITE_ZITADEL_OIDC_CLIENT_ID`         | bootstrap         | Same client ID for Vite                                                         |
-| `ANTHROPIC_API_KEY`                   | manual            | Optional — AI features only; unset disables AI (`AiNotConfiguredError`)         |
-| `TELEMETRY_ENABLED`                   | `.env.example`    | Flag to enable/disable OpenTelemetry and Prometheus collection                  |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`         | `.env.example`    | HTTP endpoint for trace export (e.g., http://localhost:4318/v1/traces)          |
-| `OTEL_SERVICE_NAME`                   | `.env.example`    | Service name for distributed trace grouping                                     |
-| `SCHEDULE_TICK_INTERVAL_SECONDS`      | `.env.example`    | Temporal scheduler tick poll interval, seconds. Optional — defaults to 60.      |
-| `SCHEDULE_CATCH_UP_MAX`               | `.env.example`    | Cap on missed fires executed in one catch-up run. Optional — defaults to 24.    |
+| Variable                              | Written by        | Purpose                                                                                   |
+| ------------------------------------- | ----------------- | ----------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                        | `.env.example`    | App connection via PgBouncer (transaction mode, required for RLS)                         |
+| `MIGRATION_DATABASE_URL`              | `.env.example`    | Direct Postgres for DDL — bypasses PgBouncer                                              |
+| `DATABASE_DIRECT_URL`                 | `.env.example`    | Direct Postgres as `app_user` for advisory locks (#752)                                   |
+| `DATABASE_LOCK_POOL_MAX`              | `.env.example`    | Direct lock pool size per process (default 5); counts toward `max_connections`            |
+| `ZITADEL_MASTERKEY`                   | `setup.sh`/`.ps1` | Zitadel's own encryption key — generated once, reused on re-run                           |
+| `ZITADEL_ADMIN_PASSWORD`              | `setup.sh`/`.ps1` | Password for `owZitadelAdmin@openwind.local` — generated once, reused on re-run           |
+| `ZITADEL_ISSUER`                      | bootstrap         | OIDC issuer URL — must match JWT `iss` claim exactly                                      |
+| `ZITADEL_AUDIENCE`                    | bootstrap         | Project ID — must match JWT `aud` claim                                                   |
+| `ZITADEL_OIDC_CLIENT_ID`              | bootstrap         | Frontend OIDC client (public client, PKCE — no secret in normal operation)                |
+| `ZITADEL_OIDC_CLIENT_SECRET`          | bootstrap         | Empty for the frontend app (registered as a public/PKCE client)                           |
+| `ZITADEL_INTROSPECTION_CLIENT_ID`     | bootstrap         | Token introspection service account                                                       |
+| `ZITADEL_INTROSPECTION_CLIENT_SECRET` | bootstrap         | Token introspection secret                                                                |
+| `ZITADEL_KEY_JSON`                    | bootstrap         | Base64 machine key for M2M API calls                                                      |
+| `VITE_ZITADEL_ISSUER`                 | bootstrap         | Same issuer, prefixed for Vite (browser-accessible)                                       |
+| `VITE_ZITADEL_OIDC_CLIENT_ID`         | bootstrap         | Same client ID for Vite                                                                   |
+| `ANTHROPIC_API_KEY`                   | manual            | Optional — AI features only; unset disables AI (`AiNotConfiguredError`)                   |
+| `TELEMETRY_ENABLED`                   | `.env.example`    | Flag to enable/disable OpenTelemetry and Prometheus collection                            |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`         | `.env.example`    | HTTP endpoint for trace export (e.g., http://localhost:4318/v1/traces)                    |
+| `OTEL_SERVICE_NAME`                   | `.env.example`    | Service name for distributed trace grouping                                               |
+| `SCHEDULE_TICK_INTERVAL_SECONDS`      | `.env.example`    | Temporal scheduler tick poll interval, seconds. Optional — defaults to 60.                |
+| `SCHEDULE_CATCH_UP_MAX`               | `.env.example`    | Cap on missed fires executed in one catch-up run. Optional — defaults to 24.              |
+| `SCHEDULE_MIN_INTERVAL_MINUTES`       | `.env.example`    | Closest two fires of a schedule rule may be, minutes (1–1380). Optional — defaults to 60. |
 
 **Why two database URLs?**
 `app_user` connects via PgBouncer in transaction mode, which is required for
@@ -428,11 +460,22 @@ Migrations live in `packages/db/migrations/` as numbered SQL files. Each runs
 in a transaction. The journal at `packages/db/migrations/meta/_journal.json`
 controls which files run — Drizzle reads it to determine pending migrations.
 
+### Module catalog
+
+The `modules` table (the Templates page, and what `category = 'core'` auto-installs for new
+tenants) is written only by the migration role. `pnpm db:migrate` (and the compose `bootstrap`
+container, which runs it) syncs it from `packages/db/src/module-catalog.ts` after the migrations,
+on every run: an idempotent upsert keyed on `slug` that refreshes name, description, version,
+`is_system`, `min_plan` and `category`, and never touches `is_visible` (an admin setting, which
+`app_user` may update through a column-scoped grant, migration 0159). The API role is read-only on
+the table (ADR-005 Amendment 1, migration 0061), so after changing the catalog file, re-run the
+migrations; restarting the API is not enough.
+
 ### Seeding
 
 ```bash
 pnpm db:seed           # base tenant seed (idempotent)
-pnpm seed:demo         # Helpdesk demo data — entity type, workflow, 5 tickets
+pnpm seed:demo         # re-syncs the module catalog (needs MIGRATION_DATABASE_URL)
 ```
 
 Both run automatically as part of setup. Safe to re-run — all inserts use
@@ -483,12 +526,13 @@ Zitadel's own database lives in the separate `zitadel-db` container (in
 
 ### What gets backed up
 
-| Service                                             | Backed up? | Why                                                                                                                                                  |
-| --------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Postgres (`postgres` service)                       | Yes        | Primary store — tenant data, entities, workflows, automations. Critical.                                                                             |
-| Local-disk file storage (`FILES_STORAGE_PATH_HOST`) | Yes        | Uploaded file attachments (`packages/files`; MinIO was decommissioned in PR #340). Critical, and not reconstructable from Postgres.                  |
-| Redis                                               | No         | Queues (BullMQ), rate-limit counters, caches — all rebuildable/ephemeral.                                                                            |
-| Novu's Mongo                                        | No         | Notification delivery state — rebuildable; in-flight notifications may be lost on restore, which is an acceptable tradeoff for a non-critical store. |
+| Service                                             | Backed up? | Why                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Postgres (`postgres` service)                       | Yes        | Primary store — tenant data, entities, workflows, automations. Critical.                                                                                                                                                                                                                                 |
+| Local-disk file storage (`FILES_STORAGE_PATH_HOST`) | Yes        | Uploaded file attachments (`packages/files`; MinIO was decommissioned in PR #340). Critical, and not reconstructable from Postgres.                                                                                                                                                                      |
+| Redis                                               | No         | Queues (BullMQ), rate-limit counters, caches — all rebuildable/ephemeral.                                                                                                                                                                                                                                |
+| Novu's Mongo                                        | No         | Notification delivery state — rebuildable; in-flight notifications may be lost on restore, which is an acceptable tradeoff for a non-critical store.                                                                                                                                                     |
+| Superset metadata database (`superset`)             | No         | Deliberate (spec D5, #728): provisioned dashboards, charts and datasets are rebuilt from `docker/superset/tiles.yaml`; saved queries and charts users authored themselves are not, and are lost on a restore. No backup holds an erased person's Superset data, so nothing is re-erased after a restore. |
 
 ### Running a backup
 
@@ -715,6 +759,32 @@ MIGRATION_DATABASE_URL=postgresql://migration_user:migration_user_dev_password@l
 ```
 
 If missing, it is in `.env.example` — copy it manually or re-run setup.
+
+### Sandbox provisioning fails with a username validation error
+
+Sandbox provisioning creates Zitadel users with a bare short username (for example `olivia.smith`,
+no `@domain` suffix). That only works while the Zitadel domain policy has
+`userLoginMustBeDomain = false`, which is the default. `userLoginMustBeDomain` is an
+instance-level setting (an organisation can override it), so a deployment that turns it on makes
+provisioning fail with an opaque Zitadel validation error. In the Zitadel Console, open
+Instance Settings → Login → Username and check that "Require the organisation domain in the
+username" is off (and that the sandbox org has no override).
+
+### API exits at startup: module catalog is empty
+
+The API reads the `modules` catalog as `app_user` before it listens and exits non-zero if it has
+no rows, because `app_user` cannot write it. Run the migration step as `migration_user`, which also
+syncs the catalog, then start the API again:
+
+```bash
+pnpm db:migrate        # host mode; needs MIGRATION_DATABASE_URL in .env.local
+# or, in the compose stack:
+docker compose --profile bootstrap up bootstrap
+```
+
+`pnpm reset:data` clears and re-syncs the catalog in one transaction, so it never leaves it empty.
+Compose does not yet have a one-shot `migrate` service that `ow-backend` waits on, so `docker
+compose up -d` alone on a fresh database does not populate the catalog; run bootstrap first.
 
 ### Port already in use
 

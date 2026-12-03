@@ -1,3 +1,4 @@
+import { useTranslation } from "react-i18next";
 import React from "react";
 import { SandboxRowActions } from "./sandbox-row-actions.js";
 import {
@@ -33,6 +34,7 @@ export function SandboxesTable({
   onSelect,
   onActionDone,
 }: SandboxesTableProps): React.ReactElement {
+  const { t } = useTranslation();
   const [query, setQuery] = React.useState("");
   const [trialFilter, setTrialFilter] = React.useState<TrialFilter>("all");
   const [sort, setSort] = React.useState<{ key: SortKey; asc: boolean }>({
@@ -75,30 +77,30 @@ export function SandboxesTable({
         <input
           className="form-input"
           type="search"
-          placeholder="Search by name or id…"
-          aria-label="Search sandboxes"
+          placeholder={t("platformAdmin.searchByNameOrId")}
+          aria-label={t("platformAdmin.searchSandboxes")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
         <select
           className="pa-select"
-          aria-label="Filter by trial status"
+          aria-label={t("platformAdmin.filterByTrialStatus")}
           value={trialFilter}
           // The <option> values below are exactly TrialFilter's members.
           onChange={(e) => setTrialFilter(e.target.value as TrialFilter)}
         >
-          <option value="all">Any trial status</option>
-          <option value="active">Trial active</option>
-          <option value="expired">Trial expired</option>
-          <option value="none">No trial</option>
+          <option value="all">{t("platformAdmin.anyTrialStatus")}</option>
+          <option value="active">{t("platformAdmin.trialActive")}</option>
+          <option value="expired">{t("platformAdmin.trialExpired")}</option>
+          <option value="none">{t("platformAdmin.noTrial")}</option>
         </select>
       </div>
 
       {rows.length === 0 ? (
         <p className="pa-muted">
           {sandboxes.length === 0
-            ? "No sandboxes yet."
-            : "No sandboxes match these filters."}
+            ? t("platformAdmin.noSandboxesYet")
+            : t("platformAdmin.noSandboxesMatch")}
         </p>
       ) : (
         <div className="pa-table-wrap">
@@ -111,7 +113,7 @@ export function SandboxesTable({
                     className="pa-sort-btn"
                     onClick={() => toggleSort("name")}
                   >
-                    Name {sortIndicator("name")}
+                    {t("platformAdmin.name")} {sortIndicator("name")}
                   </button>
                 </th>
                 <th>
@@ -120,7 +122,7 @@ export function SandboxesTable({
                     className="pa-sort-btn"
                     onClick={() => toggleSort("trialEndsAt")}
                   >
-                    Trial {sortIndicator("trialEndsAt")}
+                    {t("platformAdmin.trial")} {sortIndicator("trialEndsAt")}
                   </button>
                 </th>
                 <th>
@@ -129,10 +131,10 @@ export function SandboxesTable({
                     className="pa-sort-btn"
                     onClick={() => toggleSort("createdAt")}
                   >
-                    Created {sortIndicator("createdAt")}
+                    {t("platformAdmin.created")} {sortIndicator("createdAt")}
                   </button>
                 </th>
-                <th aria-label="Actions" />
+                <th aria-label={t("platformAdmin.actions")} />
               </tr>
             </thead>
             <tbody>
@@ -154,20 +156,20 @@ export function SandboxesTable({
                         className={`badge ${TRIAL_BADGE[s.trialStatus].cls}`}
                         style={{ alignSelf: "flex-start" }}
                       >
-                        {TRIAL_BADGE[s.trialStatus].label}
+                        {t(TRIAL_BADGE[s.trialStatus].labelKey)}
                       </span>
                       {s.trialEndsAt && (
                         <span
                           className="pa-muted"
                           title={new Date(s.trialEndsAt).toLocaleString()}
                         >
-                          {trialCountdown(s.trialEndsAt)}
+                          {trialCountdown(t, s.trialEndsAt)}
                         </span>
                       )}
                     </div>
                   </td>
                   <td title={new Date(s.createdAt).toLocaleString()}>
-                    {relativeTime(s.createdAt)}
+                    {relativeTime(t, s.createdAt)}
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
                     <div className="pa-row-actions">
@@ -175,6 +177,8 @@ export function SandboxesTable({
                         tenantId={s.id}
                         tenantName={s.name}
                         trialEndsAt={s.trialEndsAt}
+                        logo={s.logo}
+                        loginKey={s.loginKey}
                         onDone={onActionDone}
                       />
                     </div>

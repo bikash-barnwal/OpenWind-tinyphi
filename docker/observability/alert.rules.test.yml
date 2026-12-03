@@ -58,6 +58,474 @@ tests:
         alertname: ScheduleExecutionFailureRateHigh
         exp_alerts: []
 
+  - name: a Superset erasure that spent every retry raises SupersetErasureFailed
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="completed"}'
+        values: "0+1x30"
+      - series: 'openwind_superset_erasure_total{outcome="failed"}'
+        values: "0x10 1x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SupersetErasureFailed
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SupersetErasureFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              outcome: failed
+            exp_annotations:
+              summary: "A Superset erasure did not complete (failed)"
+              description: "1 Superset erasure(s) with outcome failed in the last hour (failed: ran out of retries; not_queued: could not be queued; unverified: the Stage 2 state of Superset could not be confirmed). Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md."
+
+  - name: an erasure that could not be queued raises SupersetErasureFailed
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="not_queued"}'
+        values: "0x10 1x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SupersetErasureFailed
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SupersetErasureFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              outcome: not_queued
+            exp_annotations:
+              summary: "A Superset erasure did not complete (not_queued)"
+              description: "1 Superset erasure(s) with outcome not_queued in the last hour (failed: ran out of retries; not_queued: could not be queued; unverified: the Stage 2 state of Superset could not be confirmed). Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md."
+
+  - name: an erasure that passed its 30-day target raises SupersetErasureBreached once, and clears
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="breached"}'
+        values: "0x10 1x120"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SupersetErasureBreached
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SupersetErasureBreached
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "A Superset erasure passed its 30-day target"
+              description: "1 Superset erasure(s) were still open 30 days after they were owed (GDPR Article 17). Tell the Data Protection Officer and follow docs/runbooks/superset-erasure.md."
+      - eval_time: 100m
+        alertname: SupersetErasureBreached
+        exp_alerts: []
+
+  - name: an unverified erasure raises SupersetErasureFailed (#1137)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="unverified"}'
+        values: "0x10 1x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SupersetErasureFailed
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SupersetErasureFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              outcome: unverified
+            exp_annotations:
+              summary: "A Superset erasure did not complete (unverified)"
+              description: "1 Superset erasure(s) with outcome unverified in the last hour (failed: ran out of retries; not_queued: could not be queued; unverified: the Stage 2 state of Superset could not be confirmed). Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md."
+
+  - name: a config mismatch held for 10 minutes raises SupersetErasureConfigMismatch (#1137)
+    interval: 1m
+    input_series:
+      # The API and the worker both report the same value.
+      - series: 'openwind_superset_erasure_config_mismatch{instance="api"}'
+        values: "0x5 1x30"
+      - series: 'openwind_superset_erasure_config_mismatch{instance="worker"}'
+        values: "0x5 1x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SupersetErasureConfigMismatch
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: SupersetErasureConfigMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "Superset and the platform disagree on whether Stage 2 is on"
+              description: "The Superset erasure self-check found Superset and the API or worker disagreeing on whether Stage 2 is on for over 10 minutes. Set SUPERSET_DEPLOYMENT=on and SUPERSET_OAUTH_CLIENT_ID on backend and worker (and the id on superset and superset-init); see docs/runbooks/superset-erasure.md."
+
+  - name: a mismatch that clears within 10 minutes does not alert (#1137)
+    interval: 1m
+    input_series:
+      - series: "openwind_superset_erasure_config_mismatch"
+        values: "0x5 1x5 0x20"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SupersetErasureConfigMismatch
+        exp_alerts: []
+
+  - name: a self-check that never passes raises SupersetErasureSelfcheckFailing (#1137)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="ok"}'
+        values: "0x90"
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="unreachable"}'
+        values: "0+1x90"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SupersetErasureSelfcheckFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+            exp_annotations:
+              summary: "No Superset erasure self-check has passed in the last hour"
+              description: "The worker's Superset erasure self-check has not passed for an hour, so erasure cannot be verified. Follow docs/runbooks/superset-erasure.md (a deployment without Superset: leave SUPERSET_DEPLOYMENT=off)."
+
+  - name: a passing self-check keeps SupersetErasureSelfcheckFailing quiet (#1137)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="ok"}'
+        values: "0+1x90"
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="unreachable"}'
+        values: "0x90"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: SupersetErasureSelfcheckFailing
+        exp_alerts: []
+
+  - name: a deployment without Superset (only skipped checks) never raises SupersetErasureSelfcheckFailing (#1137)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="ok"}'
+        values: "0x90"
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="unreachable"}'
+        values: "0x90"
+      - series: 'openwind_superset_erasure_selfcheck_total{outcome="skipped"}'
+        values: "0+1x90"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: SupersetErasureSelfcheckFailing
+        exp_alerts: []
+
+  - name: successful erasures alone stay quiet
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="completed"}'
+        values: "0+1x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SupersetErasureFailed
+        exp_alerts: []
+
+  - name: a failed job left in the superset-erasure queue raises SupersetErasureJobFailedInQueue
+    interval: 1m
+    input_series:
+      - series: 'bullmq_queue_depth{queue_name="superset-erasure",status="failed"}'
+        values: "0x5 1x30"
+      - series: 'bullmq_queue_depth{queue_name="superset-erasure",status="waiting"}'
+        values: "0x35"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SupersetErasureJobFailedInQueue
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SupersetErasureJobFailedInQueue
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              queue_name: superset-erasure
+              status: failed
+            exp_annotations:
+              summary: "A failed Superset erasure job is waiting in the queue"
+              description: "1 superset-erasure job(s) are in the failed state. Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md."
+
+  - name: SupersetErasureJobFailedInQueue resolves once the sweep has removed the failed job
+    interval: 1m
+    input_series:
+      - series: 'bullmq_queue_depth{queue_name="superset-erasure",status="failed"}'
+        values: "0x5 1x30 0x30"
+      - series: 'bullmq_queue_depth{queue_name="superset-erasure",status="waiting"}'
+        values: "0x65"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SupersetErasureJobFailedInQueue
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              queue_name: superset-erasure
+              status: failed
+            exp_annotations:
+              summary: "A failed Superset erasure job is waiting in the queue"
+              description: "1 superset-erasure job(s) are in the failed state. Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md."
+      - eval_time: 50m
+        alertname: SupersetErasureJobFailedInQueue
+        exp_alerts: []
+
+  - name: other queues with failed jobs do not raise SupersetErasureJobFailedInQueue
+    interval: 1m
+    input_series:
+      - series: 'bullmq_queue_depth{queue_name="export",status="failed"}'
+        values: "3x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SupersetErasureJobFailedInQueue
+        exp_alerts: []
+
+  - name: sustained rate limiting raises SupersetErasureRateLimited (#1081)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="rate_limited"}'
+        values: "0x60 15x30"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: SupersetErasureRateLimited
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: SupersetErasureRateLimited
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+            exp_annotations:
+              summary: "Superset erasure jobs are frequently rate-limited"
+              description: "15 Superset erasure call(s) were rate-limited (HTTP 429) in the last hour. Erasure jobs are being delayed; check SUPERSET_ERASURE_RATE_LIMIT against the worker limiter and follow docs/runbooks/superset-erasure.md."
+
+  - name: occasional rate limiting below threshold does not raise SupersetErasureRateLimited (#1081)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="rate_limited"}'
+        values: "0x60 5x30"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: SupersetErasureRateLimited
+        exp_alerts: []
+
+  - name: the first failure of a process still raises SupersetErasureFailed because the counter starts at zero
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_total{outcome="failed"}'
+        values: "0x10 1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SupersetErasureFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              outcome: failed
+            exp_annotations:
+              summary: "A Superset erasure did not complete (failed)"
+              description: "1 Superset erasure(s) with outcome failed in the last hour (failed: ran out of retries; not_queued: could not be queued; unverified: the Stage 2 state of Superset could not be confirmed). Personal data may remain in Superset; follow docs/runbooks/superset-erasure.md."
+
+  - name: unreconciled user erasures older than 1 hour raise SupersetErasureUnreconciled after 10m
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_unreconciled_older_than_1h{instance="api"}'
+        values: "0x5 2x25"
+      - series: 'openwind_superset_erasure_unreconciled_older_than_1h{instance="worker"}'
+        values: "0x5 2x25"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SupersetErasureUnreconciled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: SupersetErasureUnreconciled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "Unreconciled Superset erasures older than 1 hour"
+              description: "2 Superset erasure(s) (user deletions or tenant purges) committed over 1 hour ago have not completed. The reconciler could not re-queue them, the erasure jobs are failing, or they ran out of retries. Follow docs/runbooks/superset-erasure.md."
+
+  - name: SupersetErasureUnreconciled clears when gauge returns to zero
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_unreconciled_older_than_1h{instance="worker"}'
+        values: "0x5 1x15 0x20"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: SupersetErasureUnreconciled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+            exp_annotations:
+              summary: "Unreconciled Superset erasures older than 1 hour"
+              description: "1 Superset erasure(s) (user deletions or tenant purges) committed over 1 hour ago have not completed. The reconciler could not re-queue them, the erasure jobs are failing, or they ran out of retries. Follow docs/runbooks/superset-erasure.md."
+      - eval_time: 30m
+        alertname: SupersetErasureUnreconciled
+        exp_alerts: []
+
+  # Age series (openwind_superset_erasure_oldest_open_age_seconds): the value is the age of the
+  # tenant's oldest open audit row, so these inputs grow by 60 s per 1-minute sample, like the production gauge does.
+  # A tenant with nothing left open is zero-filled by the gauge (the exporter would otherwise hold its last age).
+  - name: an erasure open for more than 7 days raises SupersetErasurePending7d, once for the api and worker exports, and clears when completed
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_oldest_open_age_seconds{instance="api",tenant_id="t-1"}'
+        values: "0+60x10300 0x100"
+      - series: 'openwind_superset_erasure_oldest_open_age_seconds{instance="worker",tenant_id="t-1"}'
+        values: "0+60x10300 0x100"
+    alert_rule_test:
+      - eval_time: 1440m
+        alertname: SupersetErasurePending7d
+        exp_alerts: []
+      - eval_time: 10085m
+        alertname: SupersetErasurePending7d
+        exp_alerts: []
+      - eval_time: 10200m
+        alertname: SupersetErasurePending7d
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              tenant_id: t-1
+            exp_annotations:
+              summary: "Superset erasure pending for more than 7 days"
+              description: "The oldest Superset erasure for tenant t-1 has had no completed record for more than 7 days. Target completion is 30 days under GDPR Article 17; follow docs/runbooks/superset-erasure.md."
+      - eval_time: 10400m
+        alertname: SupersetErasurePending7d
+        exp_alerts: []
+
+  - name: a gap in the series does not reset SupersetErasurePending7d (a failed sweep, a Prometheus restart)
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_oldest_open_age_seconds{tenant_id="t-gap"}'
+        values: "0+60x6000 _x500 390060+60x5000"
+    alert_rule_test:
+      - eval_time: 6200m
+        alertname: SupersetErasurePending7d
+        exp_alerts: []
+      - eval_time: 10200m
+        alertname: SupersetErasurePending7d
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+              tenant_id: t-gap
+            exp_annotations:
+              summary: "Superset erasure pending for more than 7 days"
+              description: "The oldest Superset erasure for tenant t-gap has had no completed record for more than 7 days. Target completion is 30 days under GDPR Article 17; follow docs/runbooks/superset-erasure.md."
+
+  - name: SupersetErasurePending25d is critical, and keeps firing past day 30 instead of resolving
+    interval: 5m
+    input_series:
+      - series: 'openwind_superset_erasure_oldest_open_age_seconds{tenant_id="t-late"}'
+        values: "0+300x14000"
+    alert_rule_test:
+      - eval_time: 35000m
+        alertname: SupersetErasurePending25d
+        exp_alerts: []
+      - eval_time: 36100m
+        alertname: SupersetErasurePending25d
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              tenant_id: t-late
+            exp_annotations:
+              summary: "Superset erasure pending for more than 25 days"
+              description: "The oldest Superset erasure for tenant t-late has had no completed record for more than 25 days. The 30-day target under GDPR Article 17 is less than 5 days away, or has passed if this has been firing for longer. Escalate per docs/runbooks/superset-erasure.md."
+      - eval_time: 43300m
+        alertname: SupersetErasurePending25d
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              tenant_id: t-late
+            exp_annotations:
+              summary: "Superset erasure pending for more than 25 days"
+              description: "The oldest Superset erasure for tenant t-late has had no completed record for more than 25 days. The 30-day target under GDPR Article 17 is less than 5 days away, or has passed if this has been firing for longer. Escalate per docs/runbooks/superset-erasure.md."
+
+  - name: an erasure that completed at day 26 clears SupersetErasurePending25d, and the 7-day alert with it
+    interval: 5m
+    input_series:
+      - series: 'openwind_superset_erasure_oldest_open_age_seconds{tenant_id="t-done"}'
+        values: "0+300x7500 0x200"
+    alert_rule_test:
+      - eval_time: 37000m
+        alertname: SupersetErasurePending25d
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: platform
+              tenant_id: t-done
+            exp_annotations:
+              summary: "Superset erasure pending for more than 25 days"
+              description: "The oldest Superset erasure for tenant t-done has had no completed record for more than 25 days. The 30-day target under GDPR Article 17 is less than 5 days away, or has passed if this has been firing for longer. Escalate per docs/runbooks/superset-erasure.md."
+      - eval_time: 38000m
+        alertname: SupersetErasurePending25d
+        exp_alerts: []
+      - eval_time: 38000m
+        alertname: SupersetErasurePending7d
+        exp_alerts: []
+
+  - name: an erasure younger than 7 days raises neither age alert
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_oldest_open_age_seconds{tenant_id="t-new"}'
+        values: "0+60x9000"
+    alert_rule_test:
+      - eval_time: 9000m
+        alertname: SupersetErasurePending7d
+        exp_alerts: []
+      - eval_time: 9000m
+        alertname: SupersetErasurePending25d
+        exp_alerts: []
+
+  # #1195 S-N1: the gauge value is a unix time, so these inputs are the sample time itself while the
+  # sweep publishes (60 s per 1-minute sample) and then freeze when it stops.
+  - name: a sweep that stops publishing raises SupersetErasureMonitorStalled, and it clears when the sweep resumes
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_last_sweep_timestamp_seconds{instance="api"}'
+        values: "0+60x20 1200x40 2460+60x40"
+      - series: 'openwind_superset_erasure_last_sweep_timestamp_seconds{instance="worker"}'
+        values: "0+60x20 1200x40 2460+60x40"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SupersetErasureMonitorStalled
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SupersetErasureMonitorStalled
+        exp_alerts: []
+      - eval_time: 58m
+        alertname: SupersetErasureMonitorStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: platform
+            exp_annotations:
+              summary: "The Superset erasure monitor has stopped publishing"
+              description: "The Superset erasure reconcile sweep has not published a snapshot for more than 30 minutes, so the pending-erasure alerts cannot be trusted and nothing is being re-queued. Check the worker and the sweep's mode (docs/runbooks/superset-erasure.md)."
+      - eval_time: 90m
+        alertname: SupersetErasureMonitorStalled
+        exp_alerts: []
+
+  - name: SupersetErasureMonitorStalled stays quiet when nothing has ever been published
+    interval: 1m
+    input_series:
+      - series: 'openwind_superset_erasure_unreconciled_older_than_1h{instance="worker"}'
+        values: "0x120"
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: SupersetErasureMonitorStalled
+        exp_alerts: []
+
   - name: a slow tick raises ScheduleTickDurationSLOBreach
     interval: 1m
     input_series:

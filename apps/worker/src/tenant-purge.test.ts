@@ -12,6 +12,7 @@
  * db -- on an app_user connection plain db either lacks the grant or, with no tenant context,
  * RLS makes the statement match nothing.
  */
+import type * as RedisModule from "@platform/redis";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 type Processor = (job: unknown) => Promise<void>;
@@ -33,7 +34,20 @@ vi.mock("@platform/telemetry", () => ({
       return Promise.resolve();
     }
   },
+  supersetErasureTotal: { add: vi.fn() },
 }));
+const { mockReadSelfcheck } = vi.hoisted(() => ({
+  mockReadSelfcheck: vi.fn(),
+}));
+vi.mock("@platform/redis", async () => {
+  // The real resolver: the point is how the purge acts on it. Only the Redis read is replaced.
+  const real = await vi.importActual<typeof RedisModule>("@platform/redis");
+  return {
+    readSupersetSelfcheck: mockReadSelfcheck,
+    resolveSupersetErasureMode: real.resolveSupersetErasureMode,
+    supersetErasureOwed: real.supersetErasureOwed,
+  };
+});
 
 // A query builder stand-in: every method returns itself and awaiting it yields `result`.
 function chain(result: unknown): unknown {
@@ -47,6 +61,23 @@ function chain(result: unknown): unknown {
   });
   return proxy;
 }
+
+// Values the lifecycle connection's tenants update was asked to set (the 'purged' tombstone).
+const lifecycleSets: unknown[] = [];
+const lifecycleTx = new Proxy(
+  {},
+  {
+    get: (_t, p) =>
+      p === "update"
+        ? () => ({
+            set: (values: unknown) => {
+              lifecycleSets.push(values);
+              return chain([]);
+            },
+          })
+        : () => chain([]),
+  },
+);
 
 const PLAIN_DB = { kind: "plain-db" };
 const TENANT_TX = { kind: "tenant-tx" };
@@ -97,6 +128,7 @@ const mockWithTenantContext = vi.fn(
     ),
 );
 const mockTenantStatus = vi.fn(() => [{ status: "deleted" }]);
+const mockOpenRequest = vi.fn();
 
 vi.mock("@platform/db", () => {
   const db = recordingConn(PLAIN_DB, "plain", () => mockTenantStatus());
@@ -135,20 +167,25 @@ vi.mock("@platform/db", () => {
     "ticketLabels",
     "entityInstanceTags",
     "teams",
+    "teamMembers",
     "services",
     "onCallSchedules",
+    "onCallRotations",
+    "onCallScheduleNotices",
     "notificationPolicies",
     "scheduleRules",
     "scheduleExecutions",
     "orgEmployees",
     "orgDirectorySyncRuns",
+    "tenantSettings",
   ];
   return {
     ...Object.fromEntries(tableNames.map((name) => [name, { table: name }])),
     db,
     withTenantContext: (...args: Parameters<typeof mockWithTenantContext>) =>
       mockWithTenantContext(...args),
-    withTenantLifecycleContext: (fn: (tx: unknown) => unknown) => fn(chain([])),
+    withTenantLifecycleContext: (fn: (tx: unknown) => unknown) =>
+      fn(lifecycleTx),
     withEventLogMaintenanceContext: (
       ...args: Parameters<typeof mockWithEventLogMaintenanceContext>
     ) => mockWithEventLogMaintenanceContext(...args),
@@ -156,6 +193,8 @@ vi.mock("@platform/db", () => {
       ...args: Parameters<typeof mockWithTenantPurgeContext>
     ) => mockWithTenantPurgeContext(...args),
     purgeTenantDataFromPluginSchema: vi.fn(),
+    openSupersetErasureRequest: (...args: unknown[]) =>
+      mockOpenRequest(...args),
   };
 });
 
@@ -189,6 +228,18 @@ vi.mock("./superset-cache-flush.js", () => ({
   enqueueSupersetCacheFlush: mockEnqueueFlush,
 }));
 
+const { mockEnqueueErasure } = vi.hoisted(() => ({
+  mockEnqueueErasure: vi.fn(),
+}));
+vi.mock("./superset-erasure.js", () => ({
+  enqueueSupersetErasure: mockEnqueueErasure,
+}));
+const { mockErasureMode } = vi.hoisted(() => ({ mockErasureMode: vi.fn() }));
+vi.mock("@platform/config", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  supersetErasureMode: mockErasureMode,
+}));
+
 await import("./tenant-purge.js");
 
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
@@ -202,9 +253,13 @@ function auditCall(action: string): unknown[] | undefined {
 beforeEach(() => {
   vi.clearAllMocks();
   mockTenantStatus.mockReturnValue([{ status: "deleted" }]);
+  mockErasureMode.mockReturnValue("full");
+  mockReadSelfcheck.mockResolvedValue(null);
+  mockEnqueueErasure.mockResolvedValue(true);
   writes.plain.length = 0;
   writes.purge.length = 0;
   writes.eventLog.length = 0;
+  lifecycleSets.length = 0;
 });
 
 describe("tenant-purge retry after the DB purge committed", () => {
@@ -224,7 +279,9 @@ describe("tenant-purge retry after the DB purge committed", () => {
     await captured.processor?.(job);
 
     expect(auditCall("purge.completed")).toBeUndefined();
-    expect(mockWithTenantContext).not.toHaveBeenCalled();
+    // Only the idempotent request the erasure below depends on (#1212), never the purge itself.
+    expect(mockWithTenantContext).toHaveBeenCalledTimes(1);
+    expect(mockOpenRequest).toHaveBeenCalledTimes(1);
   });
 
   it("finishes the retry even when file deletion fails again", async () => {
@@ -252,6 +309,234 @@ describe("tenant-purge Superset cache flush (#728)", () => {
     });
     expect(mockEnqueueFlush).toHaveBeenCalledTimes(1);
     expect(mockEnqueueFlush).toHaveBeenCalledWith(TENANT_ID, "tenant_purged");
+  });
+});
+
+describe("tenant-purge Superset erasure (#728)", () => {
+  it("queues the tenant's Superset erasure after the purge", async () => {
+    await captured.processor?.({
+      id: "job-1",
+      attemptsMade: 0,
+      data: { tenantId: TENANT_ID },
+    });
+    expect(mockEnqueueErasure).toHaveBeenCalledTimes(1);
+    expect(mockEnqueueErasure).toHaveBeenCalledWith(
+      { kind: "tenant", tenantId: TENANT_ID },
+      { force: false },
+    );
+  });
+
+  it("queues it again on a retry after the purge committed, so a lost enqueue is not final", async () => {
+    mockTenantStatus.mockReturnValue([{ status: "purged" }]);
+    await captured.processor?.({
+      id: "job-1",
+      attemptsMade: 1,
+      data: { tenantId: TENANT_ID },
+    });
+    expect(mockEnqueueErasure).toHaveBeenCalledWith(
+      { kind: "tenant", tenantId: TENANT_ID },
+      { force: false },
+    );
+  });
+
+  it("fails the purge job when the erasure cannot be queued, so its retry queues it again", async () => {
+    mockEnqueueErasure.mockResolvedValueOnce(false);
+    await expect(
+      captured.processor?.({
+        id: "job-1",
+        attemptsMade: 0,
+        data: { tenantId: TENANT_ID },
+      }),
+    ).rejects.toThrow("the Superset erasure could not be queued");
+  });
+
+  it("erases in Superset when Superset reports Stage 2 on although this worker's env says off (#1137)", async () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    mockReadSelfcheck.mockResolvedValue({
+      checkedAt: Date.now(),
+      outcome: "mismatch",
+      stage2: true,
+      mismatch: true,
+    });
+    await captured.processor?.({
+      id: "job-1",
+      attemptsMade: 0,
+      data: { tenantId: TENANT_ID },
+    });
+    expect(mockEnqueueErasure).toHaveBeenCalledWith(
+      { kind: "tenant", tenantId: TENANT_ID },
+      { force: true },
+    );
+  });
+
+  it("fails the purge when this worker says Stage 2 is off and Superset has not confirmed it (#1137)", async () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    for (const none of [
+      null,
+      {
+        checkedAt: Date.now(),
+        outcome: "unreachable",
+        stage2: null,
+        mismatch: false,
+      },
+      {
+        checkedAt: Date.now() - 2 * 3600_000,
+        outcome: "ok",
+        stage2: false,
+        mismatch: false,
+      },
+    ]) {
+      mockReadSelfcheck.mockResolvedValue(none);
+      await expect(
+        captured.processor?.({
+          id: "job-1",
+          attemptsMade: 0,
+          data: { tenantId: TENANT_ID },
+        }),
+      ).rejects.toThrow("could not be verified");
+    }
+    expect(mockEnqueueErasure).not.toHaveBeenCalled();
+  });
+
+  it("does not fail the purge when Superset confirms Stage 2 is off", async () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    mockReadSelfcheck.mockResolvedValue({
+      checkedAt: Date.now(),
+      outcome: "ok",
+      stage2: false,
+      mismatch: false,
+    });
+    await expect(
+      captured.processor?.({
+        id: "job-1",
+        attemptsMade: 0,
+        data: { tenantId: TENANT_ID },
+      }),
+    ).resolves.toBeUndefined();
+    expect(mockEnqueueErasure).not.toHaveBeenCalled();
+  });
+
+  it("does not fail the purge when erasure is turned off and nothing is queued (#1137: an operator's choice)", async () => {
+    mockErasureMode.mockReturnValue("off");
+    await expect(
+      captured.processor?.({
+        id: "job-1",
+        attemptsMade: 0,
+        data: { tenantId: TENANT_ID },
+      }),
+    ).resolves.toBeUndefined();
+    expect(mockEnqueueErasure).not.toHaveBeenCalled();
+  });
+
+  it("does not fail the purge when Stage 2 is off and nothing is queued", async () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    mockReadSelfcheck.mockResolvedValue({
+      checkedAt: Date.now(),
+      outcome: "ok",
+      stage2: false,
+      mismatch: false,
+    });
+    await expect(
+      captured.processor?.({
+        id: "job-1",
+        attemptsMade: 0,
+        data: { tenantId: TENANT_ID },
+      }),
+    ).resolves.toBeUndefined();
+    expect(mockEnqueueErasure).not.toHaveBeenCalled();
+  });
+});
+
+describe("tenant-purge Superset erasure request (#1212)", () => {
+  const run = (attemptsMade = 0) =>
+    captured.processor?.({
+      id: "job-1",
+      attemptsMade,
+      data: { tenantId: TENANT_ID },
+    });
+  const unverified = () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    mockReadSelfcheck.mockResolvedValue(null);
+  };
+  const confirmedOff = () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    mockReadSelfcheck.mockResolvedValue({
+      checkedAt: Date.now(),
+      outcome: "ok",
+      stage2: false,
+      mismatch: false,
+    });
+  };
+
+  it("opens the request in the same transaction as purge.completed", async () => {
+    await run();
+    const completed = auditCall("purge.completed");
+    expect(completed).toBeDefined();
+    const opened = mockOpenRequest.mock.calls[0];
+    expect(opened?.[0]).toBe(completed?.[0]);
+    expect(opened?.[1]).toMatchObject({
+      tenantId: TENANT_ID,
+      target: { kind: "tenant" },
+      requestedAt: expect.any(Date),
+    });
+    expect(mockWriteAuditEntry.mock.invocationCallOrder[0]).toBeLessThan(
+      mockOpenRequest.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it("opens the request before queueing, so a lost enqueue still leaves a record", async () => {
+    mockEnqueueErasure.mockResolvedValueOnce(false);
+    await expect(run()).rejects.toThrow("could not be queued");
+    expect(mockOpenRequest).toHaveBeenCalled();
+  });
+
+  it("opens it when Superset's state could not be confirmed, then fails the purge for its retry", async () => {
+    unverified();
+    await expect(run()).rejects.toThrow("could not be verified");
+    expect(mockOpenRequest).toHaveBeenCalled();
+  });
+
+  it("reads Superset's state once per purge run, so the request and the queueing cannot disagree", async () => {
+    mockErasureMode.mockReturnValue("cache-only");
+    mockReadSelfcheck.mockResolvedValue(null);
+    await expect(run()).rejects.toThrow("could not be verified");
+    expect(mockReadSelfcheck).toHaveBeenCalledTimes(1);
+    expect(mockOpenRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens none when Superset confirms Stage 2 is off", async () => {
+    confirmedOff();
+    await run();
+    expect(mockOpenRequest).not.toHaveBeenCalled();
+  });
+
+  it("opens none when erasure is turned off", async () => {
+    mockErasureMode.mockReturnValue("off");
+    await run();
+    expect(mockOpenRequest).not.toHaveBeenCalled();
+  });
+
+  it("opens it on a retry after the purge committed, before it queues again", async () => {
+    mockTenantStatus.mockReturnValue([{ status: "purged" }]);
+    await run(1);
+    expect(mockOpenRequest).toHaveBeenCalledTimes(1);
+    expect(mockOpenRequest.mock.invocationCallOrder[0]).toBeLessThan(
+      mockEnqueueErasure.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+});
+
+describe("tenant-purge tombstone (R12)", () => {
+  it("clears the sandbox logo when it marks the tenant purged", async () => {
+    await captured.processor?.({
+      id: "job-1",
+      attemptsMade: 0,
+      data: { tenantId: TENANT_ID },
+    });
+
+    expect(lifecycleSets).toEqual([
+      expect.objectContaining({ status: "purged", logo: null }),
+    ]);
   });
 });
 

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   type DbOrTx,
@@ -20,13 +21,18 @@ import {
   ticketLabels,
   notificationPolicies,
   teams,
+  teamMembers,
   services,
   onCallSchedules,
+  onCallRotations,
+  onCallScheduleNotices,
   scheduleRules,
   orgEmployees,
   orgDirectorySyncRuns,
+  withTenantPurgeRoleSavepoint,
 } from "@platform/db";
 import type { EntityField } from "@platform/entity-engine";
+import { compactTeamPositions } from "@platform/teams";
 
 const REDACTED = "[REDACTED]";
 
@@ -62,11 +68,17 @@ export const USER_REFERENCE_COLUMNS_HANDLED: readonly string[] = [
   "ticket_labels.assigned_by",
   "notification_policies.created_by",
   "teams.created_by",
+  "team_members.user_id",
   "services.created_by",
   "on_call_schedules.primary_user_id",
   "on_call_schedules.backup_user_id",
   "on_call_schedules.escalation_manager_user_id",
   "on_call_schedules.created_by",
+  "on_call_rotations.last_primary_user_id",
+  "on_call_rotations.last_backup_user_id",
+  "on_call_rotations.escalation_manager_user_id",
+  "on_call_rotations.created_by",
+  "on_call_schedule_notices.user_id",
   "schedule_rules.created_by",
   "org_employees.user_id",
   "org_directory_sync_runs.triggered_by",
@@ -77,12 +89,52 @@ export const USER_REFERENCE_COLUMNS_EXEMPT: Readonly<Record<string, string>> = {
   "workflow_events.triggered_by":
     "not a user reference: holds the trigger type ('user', 'automation', 'api', 'system') — matched by the guard's column-name pattern only; the author is workflow_events.actor_id",
   "admin_audit_log.actor_id":
-    "append-only security audit trail, kept under Art. 17(3)(b); anonymized only on tenant purge",
+    "append-only security audit trail, kept under Art. 17(3)(b); reporting.* rows are pseudonymised on user erase (ADR-019 criterion 12, #1139); anonymized only on tenant purge",
   "admin_audit_log.acting_person_id":
-    "append-only security audit trail, kept under Art. 17(3)(b); anonymized only on tenant purge",
+    "append-only security audit trail, kept under Art. 17(3)(b); reporting.* rows are pseudonymised on user erase (ADR-019 criterion 12, #1139); anonymized only on tenant purge",
   "sandbox_provisioning_jobs.requested_by":
     "platform_admin who requested provisioning, not a tenant member -- table is platform-level (no tenant_id column by design, migration 0137) and is never purged/erased per-tenant",
 };
+
+/**
+ * Pseudonymous actor identifier for reporting.* audit rows (ADR-019 criterion 12, #1139).
+ * Random per erase, never derived from the user id: the id stays on the user's other audit
+ * rows, so any function of it would let those rows re-identify the pseudonymised ones.
+ * All of the erased user's reporting rows in one tenant share the token, which keeps them
+ * correlatable with each other; it does not link across tenants.
+ */
+export function newReportingPseudonym(): string {
+  return `pseudonym:${randomBytes(16).toString("hex")}`;
+}
+
+export async function pseudonymiseReportingAuditActor(
+  tx: DbOrTx,
+  tenantId: string,
+  targetUserId: string,
+): Promise<number> {
+  const pseudonym = newReportingPseudonym();
+  return withTenantPurgeRoleSavepoint(tx, async (sp) => {
+    const res = await sp.execute<{ count: number }>(sql`
+      WITH updated AS (
+        UPDATE admin_audit_log
+        SET actor_id = CASE
+              WHEN actor_id = ${targetUserId} THEN ${pseudonym}
+              ELSE actor_id
+            END,
+            acting_person_id = CASE
+              WHEN acting_person_id = ${targetUserId} THEN ${pseudonym}
+              ELSE acting_person_id
+            END
+        WHERE tenant_id = ${tenantId}::uuid
+          AND (actor_id = ${targetUserId} OR acting_person_id = ${targetUserId})
+          AND action LIKE 'reporting.%'
+        RETURNING 1
+      )
+      SELECT count(*)::int AS count FROM updated
+    `);
+    return res[0]?.count ?? 0;
+  });
+}
 
 /**
  * GDPR Art. 17 per-user erasure within one tenant (docs/specs/gdpr-erasure-coverage.md).
@@ -96,6 +148,17 @@ export const API_KEY_ROTATION_GRACE_DAYS = 30;
 export type UserErasureResult = {
   /** Keys the target created, now on a forced rotation window. */
   rotatedApiKeys: Array<{ id: string; expiresAt: Date | null }>;
+  /**
+   * Whether the target was a member of this tenant (had a tenant_users row) before the erasure.
+   * The route erases their Superset account only then (#728), so an admin cannot reach a person
+   * outside their organisation through Superset.
+   */
+  wasMember: boolean;
+  /**
+   * `reporting.*` audit rows whose actor was replaced by a pseudonym (ADR-019 criterion 12,
+   * #1139). Recorded on the erase audit row as evidence for criterion 21.
+   */
+  reportingAuditRowsPseudonymised: number;
 };
 
 export async function eraseUserFromTenant(
@@ -119,6 +182,11 @@ export async function eraseUserFromTenant(
     email: member?.email ?? null,
   });
   await scrubUserRefFields(tx, tenantId, targetUserId);
+  const reportingAuditRowsPseudonymised = await pseudonymiseReportingAuditActor(
+    tx,
+    tenantId,
+    targetUserId,
+  );
 
   // saved_views RLS also requires user_id = app.user_id, and the caller is the
   // admin, not the target — switch the GUC to the target for this one delete
@@ -435,6 +503,18 @@ export async function eraseUserFromTenant(
         eq(notificationPolicies.createdBy, targetUserId),
       ),
     );
+  const removedFrom = await tx
+    .delete(teamMembers)
+    .where(
+      and(
+        eq(teamMembers.tenantId, tenantId),
+        eq(teamMembers.userId, targetUserId),
+      ),
+    )
+    .returning({ teamId: teamMembers.teamId });
+  for (const teamId of new Set(removedFrom.map((r) => r.teamId))) {
+    await compactTeamPositions(tx, tenantId, teamId);
+  }
   await tx
     .update(teams)
     .set({ createdBy: REDACTED })
@@ -492,6 +572,52 @@ export async function eraseUserFromTenant(
       and(
         eq(onCallSchedules.tenantId, tenantId),
         eq(onCallSchedules.createdBy, targetUserId),
+      ),
+    );
+  // Rotation cursors (oncall-team-rotation R5): a redacted last primary is "not a member", so the
+  // next window starts from the head of the team list; backup and escalation manager are just cleared.
+  await tx
+    .update(onCallRotations)
+    .set({ lastPrimaryUserId: REDACTED })
+    .where(
+      and(
+        eq(onCallRotations.tenantId, tenantId),
+        eq(onCallRotations.lastPrimaryUserId, targetUserId),
+      ),
+    );
+  await tx
+    .update(onCallRotations)
+    .set({ lastBackupUserId: null })
+    .where(
+      and(
+        eq(onCallRotations.tenantId, tenantId),
+        eq(onCallRotations.lastBackupUserId, targetUserId),
+      ),
+    );
+  await tx
+    .update(onCallRotations)
+    .set({ escalationManagerUserId: null })
+    .where(
+      and(
+        eq(onCallRotations.tenantId, tenantId),
+        eq(onCallRotations.escalationManagerUserId, targetUserId),
+      ),
+    );
+  await tx
+    .update(onCallRotations)
+    .set({ createdBy: REDACTED })
+    .where(
+      and(
+        eq(onCallRotations.tenantId, tenantId),
+        eq(onCallRotations.createdBy, targetUserId),
+      ),
+    );
+  await tx
+    .delete(onCallScheduleNotices)
+    .where(
+      and(
+        eq(onCallScheduleNotices.tenantId, tenantId),
+        eq(onCallScheduleNotices.userId, targetUserId),
       ),
     );
 
@@ -606,7 +732,11 @@ export async function eraseUserFromTenant(
       ),
     );
 
-  return { rotatedApiKeys };
+  return {
+    rotatedApiKeys,
+    wasMember: member !== undefined,
+    reportingAuditRowsPseudonymised,
+  };
 }
 
 /**

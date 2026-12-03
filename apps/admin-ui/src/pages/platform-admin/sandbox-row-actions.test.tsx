@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import "../../i18n.js";
 import {
   render,
   screen,
@@ -42,6 +43,25 @@ vi.mock("./extend-trial-dialog.js", () => ({
   ),
 }));
 
+// Shallow-mocked: edit-branding-dialog.test.tsx covers the dialog itself.
+vi.mock("./edit-branding-dialog.js", () => ({
+  EditBrandingDialog: (props: {
+    onSaved: () => void;
+    onClose: () => void;
+    logo: string | null;
+  }) => (
+    <div>
+      Branding dialog ({props.logo ?? "no logo"})
+      <button type="button" onClick={props.onSaved}>
+        Save branding
+      </button>
+      <button type="button" onClick={props.onClose}>
+        Close branding
+      </button>
+    </div>
+  ),
+}));
+
 // Shallow-mocked: step-up-mfa-dialog.test.tsx covers the dialog itself.
 vi.mock("./step-up-mfa-dialog.js", () => ({
   StepUpMfaDialog: (props: {
@@ -63,20 +83,36 @@ vi.mock("./step-up-mfa-dialog.js", () => ({
 const { SandboxRowActions } = await import("./sandbox-row-actions.js");
 
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
+// Relative to now: the component hides "End trial" once the trial has ended, so a fixed date
+// here stopped the suite passing the day it went by (2026-12-01).
+const TRIAL_ENDS_AT = new Date(
+  Date.now() + 30 * 24 * 60 * 60 * 1000,
+).toISOString();
 
 function renderComponent(onDone: () => void = vi.fn()): () => void {
   render(
     <SandboxRowActions
       tenantId={TENANT_ID}
       tenantName="Acme Sandbox"
-      trialEndsAt="2026-12-01T00:00:00.000Z"
+      trialEndsAt={TRIAL_ENDS_AT}
+      logo={null}
+      loginKey="3f9a1c7e2b4d8a60"
       onDone={onDone}
     />,
   );
   return onDone;
 }
 
-function choose(item: "Reset" | "Delete" | "Extend trial" | "End trial"): void {
+function choose(
+  item:
+    | "Reset"
+    | "Delete"
+    | "Extend trial"
+    | "End trial"
+    | "Seed org chart"
+    | "Edit branding"
+    | "Copy login link",
+): void {
   fireEvent.click(screen.getByLabelText("Actions for Acme Sandbox"));
   fireEvent.click(screen.getByRole("menuitem", { name: item }));
 }
@@ -101,6 +137,23 @@ describe("SandboxRowActions", () => {
 
     expect(screen.getByText("Reset this sandbox?")).toBeTruthy();
     expect(mockFetchWithAuth).not.toHaveBeenCalled();
+  });
+
+  it("calls the seed-org-tree endpoint and onDone after confirming", async () => {
+    const onDone = renderComponent();
+    choose("Seed org chart");
+    expect(screen.getByText("Seed the org chart?")).toBeTruthy();
+    expect(mockFetchWithAuth).not.toHaveBeenCalled();
+
+    fireEvent.click(getConfirmButton("Seed org chart"));
+
+    await waitFor(() => {
+      expect(mockFetchWithAuth).toHaveBeenCalledWith(
+        `/api/platform-admin/sandboxes/${TENANT_ID}/seed-org-tree`,
+        { method: "POST" },
+      );
+    });
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
   });
 
   it("calls the reset endpoint and onDone after confirming", async () => {
@@ -149,6 +202,7 @@ describe("SandboxRowActions", () => {
     it.each([
       ["Reset", "reset"],
       ["Delete", "delete"],
+      ["Seed org chart", "seed-org-tree"],
     ] as const)(
       "%s: opens the code dialog instead of an error, and retries the same action once verified",
       async (label, path) => {
@@ -271,7 +325,15 @@ describe("SandboxRowActions", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     fireEvent.click(screen.getByLabelText("Actions for Acme Sandbox"));
     expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual(
-      ["Reset", "Extend trial", "End trial", "Delete"],
+      [
+        "Reset",
+        "Seed org chart",
+        "Extend trial",
+        "Edit branding",
+        "Copy login link",
+        "End trial",
+        "Delete",
+      ],
     );
   });
 
@@ -282,6 +344,8 @@ describe("SandboxRowActions", () => {
           tenantId={TENANT_ID}
           tenantName="Acme Sandbox"
           trialEndsAt={null}
+          logo={null}
+          loginKey="3f9a1c7e2b4d8a60"
           onDone={vi.fn()}
         />
       </div>,
@@ -353,12 +417,21 @@ describe("SandboxRowActions", () => {
         tenantId={TENANT_ID}
         tenantName="Acme Sandbox"
         trialEndsAt="2026-01-01T00:00:00.000Z"
+        logo={null}
+        loginKey="3f9a1c7e2b4d8a60"
         onDone={vi.fn()}
       />,
     );
     fireEvent.click(screen.getByLabelText("Actions for Acme Sandbox"));
     expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual(
-      ["Reset", "Extend trial", "Delete"],
+      [
+        "Reset",
+        "Seed org chart",
+        "Extend trial",
+        "Edit branding",
+        "Copy login link",
+        "Delete",
+      ],
     );
   });
 
@@ -369,24 +442,122 @@ describe("SandboxRowActions", () => {
         tenantId={TENANT_ID}
         tenantName="Acme Sandbox"
         trialEndsAt={null}
+        logo={null}
+        loginKey="3f9a1c7e2b4d8a60"
         onDone={vi.fn()}
       />,
     );
     fireEvent.click(screen.getByLabelText("Actions for Acme Sandbox"));
     expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual(
-      ["Reset", "Extend trial", "Delete"],
+      [
+        "Reset",
+        "Seed org chart",
+        "Extend trial",
+        "Edit branding",
+        "Copy login link",
+        "Delete",
+      ],
     );
   });
 
   it("opens the trial dialog with the current end and calls onDone after saving", () => {
     const onDone = renderComponent();
     choose("Extend trial");
-    expect(
-      screen.getByText("Trial dialog (2026-12-01T00:00:00.000Z)"),
-    ).toBeTruthy();
+    expect(screen.getByText(`Trial dialog (${TRIAL_ENDS_AT})`)).toBeTruthy();
     fireEvent.click(screen.getByText("Save trial"));
     expect(onDone).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/Trial dialog/)).toBeNull();
+  });
+
+  it("offers no Copy login link for a sandbox that has no login key", () => {
+    render(
+      <SandboxRowActions
+        tenantId={TENANT_ID}
+        tenantName="Acme Sandbox"
+        trialEndsAt={null}
+        logo={null}
+        loginKey={null}
+        onDone={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Actions for Acme Sandbox"));
+
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy login link" }),
+    ).toBeNull();
+  });
+
+  describe("Copy login link (R13)", () => {
+    const writeText = vi.fn();
+
+    beforeEach(() => {
+      writeText.mockReset().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+        writable: true,
+      });
+    });
+
+    it("copies the sandbox's /login?org=<login key> link and closes the menu", async () => {
+      renderComponent();
+      choose("Copy login link");
+
+      await waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith(
+          `${window.location.origin}/login?org=3f9a1c7e2b4d8a60`,
+        ),
+      );
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+
+    it("confirms the copy on the button and to assistive technology", async () => {
+      renderComponent();
+      choose("Copy login link");
+
+      await waitFor(() =>
+        expect(screen.getByRole("status").textContent).toBe(
+          "Login link copied",
+        ),
+      );
+      expect(
+        screen.getByLabelText("Actions for Acme Sandbox").textContent,
+      ).toBe("✓");
+    });
+
+    it("says so, and does not claim success, when the clipboard is refused", async () => {
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      const consoleError = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+      renderComponent();
+      choose("Copy login link");
+
+      await waitFor(() =>
+        expect(mockShowAlert).toHaveBeenCalledWith(
+          "Could not copy the login link",
+        ),
+      );
+      expect(screen.getByRole("status").textContent).toBe("");
+      consoleError.mockRestore();
+    });
+  });
+
+  it("opens the branding dialog with the current logo and calls onDone after saving", () => {
+    const onDone = renderComponent();
+    choose("Edit branding");
+    expect(screen.getByText("Branding dialog (no logo)")).toBeTruthy();
+    fireEvent.click(screen.getByText("Save branding"));
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/Branding dialog/)).toBeNull();
+  });
+
+  it("closes the branding dialog without calling onDone when it is dismissed", () => {
+    const onDone = renderComponent();
+    choose("Edit branding");
+    fireEvent.click(screen.getByText("Close branding"));
+    expect(screen.queryByText(/Branding dialog/)).toBeNull();
+    expect(onDone).not.toHaveBeenCalled();
   });
 
   it("disables the actions menu while a request for this row is in flight", async () => {

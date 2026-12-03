@@ -1,4 +1,21 @@
-import React, { useEffect, useMemo, useState } from "react";
+import i18next from "i18next";
+import { useTranslation } from "react-i18next";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import ReactFlow, {
+  Background,
+  BackgroundVariant,
+  Controls,
+  Handle,
+  MiniMap,
+  Position,
+  ReactFlowProvider,
+  useReactFlow,
+  type Edge,
+  type Node,
+  type NodeProps,
+} from "reactflow";
+import "reactflow/dist/style.css";
+import dagre from "@dagrejs/dagre";
 import { userManager } from "../authProvider.js";
 import {
   getOrgTree,
@@ -11,12 +28,12 @@ import {
 import { relativeTime } from "../lib/format.js";
 
 // docs/specs/org-directory.md T7 — the org chart page. Visible to every
-// authenticated tenant user (R7); only the manual "Sync now" button is
+// authenticated tenant user (R7); only the manual t("orgDirectory.syncNow") button is
 // admin-gated (also enforced server-side by the route itself — this is a UX
 // affordance, not the security boundary).
 //
-// Loads expanded to depth 3 by default; deeper levels expand on demand per
-// node (R8). Search matches name or email, highlights the match, and
+// Loads fully expanded for a small organisation, and to depth 3 for a large one;
+// deeper levels expand on demand per node (R8). Search matches name or email, highlights the match, and
 // auto-expands its ancestor path so it's visible in context (R9).
 
 // Same duplicated profile-role-parsing pattern as users.tsx (no shared
@@ -31,11 +48,30 @@ function getRolesFromProfile(
 }
 
 const DEFAULT_EXPAND_DEPTH = 3;
+// Up to this many people the whole chart opens expanded: a chain of managers is deeper than
+// DEFAULT_EXPAND_DEPTH and would otherwise hide most of a small organisation behind collapsed cards.
+const EXPAND_ALL_UP_TO = 60;
+
+// Counts what the chart can reach from the root, the same nodes collectDefaultExpanded walks.
+function countNodes(tree: OrgTree): number {
+  const seen = new Set<string>();
+  const pending = [tree.root.userId];
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (id === undefined || seen.has(id)) continue;
+    seen.add(id);
+    for (const child of tree.nodesByParentId[id] ?? [])
+      pending.push(child.userId);
+  }
+  return seen.size;
+}
 
 function collectDefaultExpanded(tree: OrgTree, maxDepth: number): Set<string> {
+  const limit =
+    countNodes(tree) <= EXPAND_ALL_UP_TO ? Number.POSITIVE_INFINITY : maxDepth;
   const expanded = new Set<string>();
   function walk(node: OrgNode, depth: number): void {
-    if (depth >= maxDepth) return;
+    if (depth >= limit) return;
     expanded.add(node.userId);
     for (const child of tree.nodesByParentId[node.userId] ?? []) {
       walk(child, depth + 1);
@@ -157,89 +193,192 @@ function OrgCard({
   );
 }
 
-function OrgNodeView({
-  node,
+const CARD_W = 220;
+const CARD_H = 96;
+
+interface OrgFlowNodeData {
+  node: OrgNode;
+  highlighted: boolean;
+  hasChildren: boolean;
+  isExpanded: boolean;
+  onToggle: (userId: string) => void;
+}
+
+const HIDDEN_HANDLE_STYLE: React.CSSProperties = {
+  opacity: 0,
+  pointerEvents: "none",
+};
+
+function OrgFlowNode({ data }: NodeProps<OrgFlowNodeData>): React.ReactElement {
+  const { t } = useTranslation();
+  const { node, highlighted, hasChildren, isExpanded, onToggle } = data;
+  return (
+    <div style={{ position: "relative" }}>
+      <Handle
+        type="target"
+        position={Position.Top}
+        style={HIDDEN_HANDLE_STYLE}
+      />
+      <OrgCard node={node} highlighted={highlighted} />
+      {hasChildren && (
+        <button
+          type="button"
+          className="nodrag nopan"
+          onClick={() => onToggle(node.userId)}
+          aria-label={
+            isExpanded ? t("orgDirectory.collapse") : t("orgDirectory.expand")
+          }
+          style={{
+            position: "absolute",
+            bottom: "-10px",
+            left: "50%",
+            transform: "translateX(-50%)",
+            width: "20px",
+            height: "20px",
+            borderRadius: "50%",
+            border: "1px solid var(--border-color)",
+            background: "var(--bg-primary)",
+            color: "var(--text-secondary)",
+            fontSize: "12px",
+            fontWeight: 700,
+            lineHeight: 1,
+            cursor: "pointer",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1,
+          }}
+        >
+          {isExpanded ? "−" : "+"}
+        </button>
+      )}
+      <Handle
+        type="source"
+        position={Position.Bottom}
+        style={HIDDEN_HANDLE_STYLE}
+      />
+    </div>
+  );
+}
+
+const NODE_TYPES = { org: OrgFlowNode };
+
+// Lays out only the currently-expanded part of the tree, top-down.
+function layoutVisibleTree(
+  tree: OrgTree,
+  expanded: Set<string>,
+  highlightedUserId: string | null,
+  onToggle: (userId: string) => void,
+): { nodes: Node<OrgFlowNodeData>[]; edges: Edge[] } {
+  const g = new dagre.graphlib.Graph();
+  g.setDefaultEdgeLabel(() => ({}));
+  g.setGraph({ rankdir: "TB", nodesep: 24, ranksep: 56 });
+
+  const visible: OrgNode[] = [];
+  const edges: Edge[] = [];
+  function walk(node: OrgNode): void {
+    visible.push(node);
+    g.setNode(node.userId, { width: CARD_W, height: CARD_H });
+    if (!expanded.has(node.userId)) return;
+    for (const child of tree.nodesByParentId[node.userId] ?? []) {
+      g.setEdge(node.userId, child.userId);
+      edges.push({
+        id: `${node.userId}->${child.userId}`,
+        source: node.userId,
+        target: child.userId,
+        type: "smoothstep",
+        style: { stroke: "var(--border-color)", strokeWidth: 1.5 },
+      });
+      walk(child);
+    }
+  }
+  walk(tree.root);
+
+  dagre.layout(g as Parameters<typeof dagre.layout>[0]);
+
+  const nodes = visible.map((node): Node<OrgFlowNodeData> => {
+    const pos = g.node(node.userId) as { x: number; y: number };
+    return {
+      id: node.userId,
+      type: "org",
+      position: { x: pos.x - CARD_W / 2, y: pos.y - CARD_H / 2 },
+      draggable: false,
+      data: {
+        node,
+        highlighted: highlightedUserId === node.userId,
+        hasChildren: (tree.nodesByParentId[node.userId] ?? []).length > 0,
+        isExpanded: expanded.has(node.userId),
+        onToggle,
+      },
+    };
+  });
+  return { nodes, edges };
+}
+
+function OrgFlow({
   tree,
   expanded,
   onToggle,
   highlightedUserId,
+  height,
 }: {
-  node: OrgNode;
   tree: OrgTree;
   expanded: Set<string>;
   onToggle: (userId: string) => void;
   highlightedUserId: string | null;
+  height: string;
 }): React.ReactElement {
-  const children = tree.nodesByParentId[node.userId] ?? [];
-  const isExpanded = expanded.has(node.userId);
-  const hasChildren = children.length > 0;
+  const { fitView } = useReactFlow();
+  const { nodes, edges } = useMemo(
+    () => layoutVisibleTree(tree, expanded, highlightedUserId, onToggle),
+    [tree, expanded, highlightedUserId, onToggle],
+  );
+
+  // Bring a search match into view; expanding/collapsing deliberately does not
+  // move the camera.
+  useEffect(() => {
+    if (!highlightedUserId) return;
+    const t = setTimeout(() => {
+      void fitView({
+        nodes: [{ id: highlightedUserId }],
+        maxZoom: 1,
+        duration: 300,
+      });
+    }, 50);
+    return () => clearTimeout(t);
+  }, [highlightedUserId, fitView]);
 
   return (
-    <div
-      style={{ display: "flex", flexDirection: "column", alignItems: "center" }}
-    >
-      <div style={{ position: "relative" }}>
-        <OrgCard node={node} highlighted={highlightedUserId === node.userId} />
-        {hasChildren && (
-          <button
-            type="button"
-            onClick={() => onToggle(node.userId)}
-            aria-label={isExpanded ? "Collapse" : "Expand"}
-            style={{
-              position: "absolute",
-              bottom: "-10px",
-              left: "50%",
-              transform: "translateX(-50%)",
-              width: "20px",
-              height: "20px",
-              borderRadius: "50%",
-              border: "1px solid var(--border-color)",
-              background: "var(--bg-primary)",
-              color: "var(--text-secondary)",
-              fontSize: "12px",
-              fontWeight: 700,
-              lineHeight: 1,
-              cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            {isExpanded ? "−" : "+"}
-          </button>
-        )}
-      </div>
-      {hasChildren && isExpanded && (
-        <>
-          <div
-            style={{
-              width: "1px",
-              height: "20px",
-              background: "var(--border-color)",
-            }}
-          />
-          <div style={{ display: "flex", gap: "24px", paddingTop: "0" }}>
-            {children.map((child) => (
-              <OrgNodeView
-                key={child.userId}
-                node={child}
-                tree={tree}
-                expanded={expanded}
-                onToggle={onToggle}
-                highlightedUserId={highlightedUserId}
-              />
-            ))}
-          </div>
-        </>
-      )}
+    <div style={{ height, width: "100%" }}>
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={NODE_TYPES}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable={false}
+        panOnScroll={false}
+        zoomOnScroll
+        minZoom={0.1}
+        maxZoom={2}
+        fitView
+        fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+        proOptions={{ hideAttribution: true }}
+      >
+        <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
+        <Controls showInteractive={false} />
+        <MiniMap pannable zoomable />
+      </ReactFlow>
     </div>
   );
 }
 
 function formatSyncStatus(status: SyncStatus | null): string {
   if (!status) return "";
-  if (status.syncInProgress) return "Sync in progress…";
-  if (status.lastSyncedAt === null) return "Never synced";
+  if (status.syncInProgress)
+    return i18next.t("orgDirectory.syncInProgress") as string;
+  if (status.lastSyncedAt === null)
+    return i18next.t("orgDirectory.neverSynced") as string;
   const when = relativeTime(status.lastSyncedAt);
   return status.lastSyncOk
     ? `Last synced ${when}`
@@ -247,6 +386,17 @@ function formatSyncStatus(status: SyncStatus | null): string {
 }
 
 export function OrgDirectoryPage(): React.ReactElement {
+  return <OrgChartPanel />;
+}
+
+// Shared by the /org-directory page and the modal on /users. `embedded`
+// drops the page wrapper and title (the modal supplies its own header).
+export function OrgChartPanel({
+  embedded = false,
+}: {
+  embedded?: boolean;
+}): React.ReactElement {
+  const { t } = useTranslation();
   const [tree, setTree] = useState<OrgTree | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -265,7 +415,7 @@ export function OrgDirectoryPage(): React.ReactElement {
           setExpanded(collectDefaultExpanded(data, DEFAULT_EXPAND_DEPTH));
         setError(null);
       })
-      .catch(() => setError("Failed to load org chart"))
+      .catch(() => setError(t("orgDirectory.failedToLoad")))
       .finally(() => setLoading(false));
     getOrgSyncStatus()
       .then(setSyncStatus)
@@ -317,14 +467,14 @@ export function OrgDirectoryPage(): React.ReactElement {
     });
   }, [match, parentByUserId]);
 
-  function toggle(userId: string): void {
+  const toggle = useCallback((userId: string): void => {
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(userId)) next.delete(userId);
       else next.add(userId);
       return next;
     });
-  }
+  }, []);
 
   async function handleSync(): Promise<void> {
     setSyncing(true);
@@ -332,14 +482,14 @@ export function OrgDirectoryPage(): React.ReactElement {
       await triggerOrgSync();
       load();
     } catch {
-      setError("Failed to trigger sync");
+      setError(t("orgDirectory.failedToSync"));
     } finally {
       setSyncing(false);
     }
   }
 
   return (
-    <div className="dash-page">
+    <div className={embedded ? undefined : "dash-page"}>
       <div
         style={{
           display: "flex",
@@ -351,17 +501,19 @@ export function OrgDirectoryPage(): React.ReactElement {
         }}
       >
         <div>
-          <h2
-            style={{
-              fontSize: "21px",
-              fontWeight: 800,
-              fontFamily: "var(--font-heading)",
-              color: "var(--text-primary)",
-              margin: 0,
-            }}
-          >
-            Org Chart
-          </h2>
+          {!embedded && (
+            <h2
+              style={{
+                fontSize: "21px",
+                fontWeight: 800,
+                fontFamily: "var(--font-heading)",
+                color: "var(--text-primary)",
+                margin: 0,
+              }}
+            >
+              Org Chart
+            </h2>
+          )}
           <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
             {formatSyncStatus(syncStatus)}
           </div>
@@ -371,7 +523,7 @@ export function OrgDirectoryPage(): React.ReactElement {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={"Search by name or email…"}
+            placeholder={t("orgDirectory.searchPlaceholder")}
             style={{
               fontSize: "12px",
               padding: "7px 14px",
@@ -401,7 +553,7 @@ export function OrgDirectoryPage(): React.ReactElement {
                 cursor: syncing ? "default" : "pointer",
               }}
             >
-              {syncing ? "Syncing…" : "Sync now"}
+              {syncing ? t("orgDirectory.syncing") : "Sync now"}
             </button>
           )}
         </div>
@@ -409,7 +561,7 @@ export function OrgDirectoryPage(): React.ReactElement {
 
       {loading ? (
         <div style={{ fontSize: "13px", color: "var(--text-muted)" }}>
-          {"Loading org chart…"}
+          {t("orgDirectory.loading")}
         </div>
       ) : error ? (
         <div style={{ fontSize: "13px", color: "hsl(350,80%,60%)" }}>
@@ -417,25 +569,19 @@ export function OrgDirectoryPage(): React.ReactElement {
         </div>
       ) : !tree ? (
         <div style={{ fontSize: "13px", color: "var(--text-muted)" }}>
-          {"No org chart yet — an admin needs to run the first sync."}
+          {t("orgDirectory.noData")}
         </div>
       ) : (
-        <div
-          className="data-panel"
-          style={{
-            padding: "24px",
-            overflowX: "auto",
-            display: "flex",
-            justifyContent: "center",
-          }}
-        >
-          <OrgNodeView
-            node={tree.root}
-            tree={tree}
-            expanded={expanded}
-            onToggle={toggle}
-            highlightedUserId={match?.userId ?? null}
-          />
+        <div className="data-panel" style={{ padding: 0, overflow: "hidden" }}>
+          <ReactFlowProvider>
+            <OrgFlow
+              tree={tree}
+              expanded={expanded}
+              onToggle={toggle}
+              highlightedUserId={match?.userId ?? null}
+              height={embedded ? "70vh" : "calc(100vh - 200px)"}
+            />
+          </ReactFlowProvider>
         </div>
       )}
     </div>
