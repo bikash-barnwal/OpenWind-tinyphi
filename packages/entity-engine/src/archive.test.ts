@@ -223,6 +223,32 @@ describe("restoreEntity", () => {
     expect(result).toMatchObject({ restored: true, count: 1 });
   });
 
+  it("matches the archive batch through a typed column comparison, never a raw Date in SQL", async () => {
+    // Regression: a raw sql`${col} = ${date}` handed postgres-js a JS Date it
+    // could not serialize, so every restore failed with a 500 (ERR_INVALID_ARG_TYPE).
+    mockSelectSeq.push(() => [{ id: PARENT_ID, deletedAt: ARCHIVE_TS }]);
+    mockSelectSeq.push(() => [{ toInstanceId: CHILD_A }]);
+    mockSelectSeq.push(() => [{ deletedAt: ARCHIVE_TS }]);
+    mockSelectSeq.push(() => []);
+
+    const { sql, eq } = await import("drizzle-orm");
+    await restoreEntity(dbMock as never, TENANT, PARENT_ID);
+
+    const rawWithDate = vi
+      .mocked(sql)
+      .mock.calls.filter((call) =>
+        call.slice(1).some((v) => v instanceof Date),
+      );
+    expect(rawWithDate).toHaveLength(0);
+    const batchMatches = vi
+      .mocked(eq)
+      .mock.calls.filter(
+        ([col, val]) => col === "deleted_at" && val === ARCHIVE_TS,
+      );
+    // collectBatchDescendants (1 per visited node: parent + CHILD_A) + the three restore updates
+    expect(batchMatches).toHaveLength(5);
+  });
+
   it("throws ENTITY_NOT_FOUND when ticket is not archived", async () => {
     mockSelectSeq.push(() => [{ id: PARENT_ID, deletedAt: null }]);
 

@@ -164,7 +164,7 @@ export async function restoreEntity(
         eq(entityInstances.tenantId, tenantId),
         inArray(entityInstances.id, allIds),
         // Only restore those from the same archive batch
-        sql`${entityInstances.deletedAt} = ${archiveTs}`,
+        eq(entityInstances.deletedAt, archiveTs),
       ),
     );
 
@@ -176,7 +176,7 @@ export async function restoreEntity(
       and(
         eq(entityRelations.tenantId, tenantId),
         inArray(entityRelations.fromInstanceId, allIds),
-        sql`${entityRelations.deletedAt} = ${archiveTs}`,
+        eq(entityRelations.deletedAt, archiveTs),
       ),
     );
 
@@ -193,7 +193,7 @@ export async function restoreEntity(
         eq(entityRelations.tenantId, tenantId),
         eq(entityRelations.toInstanceId, instanceId),
         eq(entityRelations.relationType, RELATION_PARENT_OF),
-        sql`${entityRelations.deletedAt} = ${archiveTs}`,
+        eq(entityRelations.deletedAt, archiveTs),
       ),
     );
 
@@ -260,7 +260,7 @@ async function collectBatchDescendants(
           eq(entityRelations.tenantId, tenantId),
           eq(entityRelations.fromInstanceId, current),
           eq(entityRelations.relationType, RELATION_PARENT_OF),
-          sql`${entityRelations.deletedAt} = ${archiveTs}`,
+          eq(entityRelations.deletedAt, archiveTs),
         ),
       );
     for (const c of children) {
