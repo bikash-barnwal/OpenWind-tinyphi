@@ -1,0 +1,27 @@
+# Server-only override, used on top of docker-compose.tinyphi.yml by deploy/tinyphi/owtp.sh.
+# Secrets come from Doppler at start time and are never written to a file on the server.
+
+x-doppler-secrets: &doppler-secrets
+  NOVU_API_KEY: ${NOVU_API_KEY:?missing in Doppler}
+  ZITADEL_SERVICE_ACCOUNT_KEY: ${ZITADEL_SERVICE_ACCOUNT_KEY:?missing in Doppler}
+  ZITADEL_INTROSPECTION_CLIENT_ID: ${ZITADEL_INTROSPECTION_CLIENT_ID:?missing in Doppler}
+  ZITADEL_INTROSPECTION_CLIENT_SECRET: ${ZITADEL_INTROSPECTION_CLIENT_SECRET:?missing in Doppler}
+
+services:
+  ow-backend:
+    environment:
+      <<: *doppler-secrets
+
+  ow-worker:
+    environment:
+      <<: *doppler-secrets
+
+  # Database migrations and base seed only. The full bootstrap would also edit the Zitadel
+  # project and reset the demo passwords, and that Zitadel is shared with the local stack.
+  bootstrap:
+    environment:
+      ZITADEL_SETUP_PAT: ""
+    command:
+      - sh
+      - -c
+      - cd packages/db && pnpm exec tsx src/run-migrations.ts && pnpm exec tsx src/seed.ts

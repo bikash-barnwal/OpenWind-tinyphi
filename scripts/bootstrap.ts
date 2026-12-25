@@ -35,6 +35,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSign } from "node:crypto";
 import { request as nodeHttpRequest } from "node:http";
+import { request as nodeHttpsRequest } from "node:https";
 import { ensureUserProjectRoles } from "./lib/zitadel-user-grants.js";
 import {
   ROTATE_INTROSPECTION_FLAG,
@@ -68,11 +69,15 @@ const ZITADEL_BASE =
   (IN_DOCKER
     ? "http://zitadel:8080"
     : `http://localhost:${_ZITADEL_HOST_PORT}`);
-// Health check always uses the internal container address — no Host header
-// routing needed, and it works regardless of EXTERNALSECURE setting.
-const ZITADEL_HEALTH_URL = IN_DOCKER
-  ? "http://zitadel:8080"
-  : `http://localhost:${_ZITADEL_HOST_PORT}`;
+// Health check uses the internal container address — no Host header routing
+// needed, and it works regardless of EXTERNALSECURE setting. An explicit
+// ZITADEL_BOOTSTRAP_URL (e.g. a hosted Zitadel) wins, so the check hits the
+// same instance the API calls go to.
+const ZITADEL_HEALTH_URL =
+  process.env["ZITADEL_BOOTSTRAP_URL"] ??
+  (IN_DOCKER
+    ? "http://zitadel:8080"
+    : `http://localhost:${_ZITADEL_HOST_PORT}`);
 // Browser-accessible URL — shown in PAT instructions and final summary.
 // When EXTERNALSECURE=true the subdomain is served over HTTPS by a reverse proxy
 // on the standard port (443) — no port suffix needed.
@@ -289,16 +294,23 @@ function httpPost(
   hostOverride: string,
   headers: Record<string, string>,
   body: string,
+  method: "POST" | "PUT" | "DELETE" = "POST",
 ): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const bodyBuf = Buffer.from(body);
-    const req = nodeHttpRequest(
+    const doRequest =
+      parsed.protocol === "https:" ? nodeHttpsRequest : nodeHttpRequest;
+    const req = doRequest(
       {
         hostname: parsed.hostname,
-        port: parsed.port ? parseInt(parsed.port) : 80,
+        port: parsed.port
+          ? parseInt(parsed.port)
+          : parsed.protocol === "https:"
+            ? 443
+            : 80,
         path: parsed.pathname + parsed.search,
-        method: "POST",
+        method,
         headers: {
           ...headers,
           Host: hostOverride,
@@ -331,10 +343,16 @@ function httpGet(
 ): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
-    const req = nodeHttpRequest(
+    const doRequest =
+      parsed.protocol === "https:" ? nodeHttpsRequest : nodeHttpRequest;
+    const req = doRequest(
       {
         hostname: parsed.hostname,
-        port: parsed.port ? parseInt(parsed.port) : 80,
+        port: parsed.port
+          ? parseInt(parsed.port)
+          : parsed.protocol === "https:"
+            ? 443
+            : 80,
         path: parsed.pathname + parsed.search,
         method: "GET",
         headers: { ...headers, Host: hostOverride },
@@ -380,6 +398,7 @@ async function zCall(
       _ZITADEL_EXTERNAL_DOMAIN,
       commonHeaders,
       options.body !== undefined ? JSON.stringify(options.body) : "",
+      method === "PUT" || method === "DELETE" ? method : "POST",
     );
   }
   if (result.status < 200 || result.status >= 300) {

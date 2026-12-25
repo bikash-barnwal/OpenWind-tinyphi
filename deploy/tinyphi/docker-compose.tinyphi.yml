@@ -1,0 +1,93 @@
+# TinyPhi stack override (fork-only). Use through deploy/tinyphi/owtp.ps1, never on its own.
+#
+# Keeps this stack fully apart from the default local stack on the same machine:
+# - own container names (owtp-*), project name, volumes and host ports (compose.env)
+# - own env file .env.tinyphi.local (bootstrap writes to it), never the default .env.local
+# - no openwind_zitadel network: talks to Zitadel Cloud over the internet only
+# Paths are relative to the repo root (the project directory).
+
+services:
+  postgres:
+    container_name: owtp-database
+  pgbouncer:
+    container_name: owtp-pgbouncer
+  openbao:
+    container_name: owtp-secrets
+  openbao-init:
+    container_name: owtp-secrets-init
+  redis:
+    container_name: owtp-cache
+  redis-cache:
+    container_name: owtp-redis-cache
+  clamav:
+    container_name: owtp-clamav
+
+  ow-backend:
+    container_name: owtp-backend
+    env_file: !override
+      - path: .env.tinyphi.local
+        required: true
+    networks: !override
+      - default
+
+  ow-worker:
+    container_name: owtp-worker
+    env_file: !override
+      - path: .env.tinyphi.local
+        required: true
+    networks: !override
+      - default
+
+  ow-frontend:
+    container_name: owtp-frontend
+    # Loopback only: on the server this is reached through the SSH tunnel, never the network.
+    ports: !override
+      - "127.0.0.1:${ADMIN_UI_HOST_PORT:-13001}:3001"
+    volumes: !override
+      - ./apps/admin-ui/src:/app/apps/admin-ui/src
+      - ./apps/admin-ui/index.html:/app/apps/admin-ui/index.html
+      - ./apps/admin-ui/vite.config.ts:/app/apps/admin-ui/vite.config.ts
+      - ./.env.tinyphi.local:/app/.env.local:ro
+
+  bootstrap:
+    container_name: owtp-bootstrap
+    env_file: !override
+      - path: .env.tinyphi.local
+        required: true
+    environment:
+      ZITADEL_BOOTSTRAP_URL: ${ZITADEL_URL}
+    volumes: !override
+      - ./.env.tinyphi.local:/app/.env.local
+    networks: !override
+      - default
+
+  # Profiles are off in compose.env. Names set anyway so turning one on can never
+  # collide with the default stack's containers or its superset image tag.
+  superset:
+    container_name: owtp-superset
+    image: owtp-superset:6.1.0
+    networks: !override
+      - default
+  superset-init:
+    container_name: owtp-superset-init
+    image: owtp-superset:6.1.0
+  novu-api:
+    container_name: owtp-notify-api
+  novu-worker:
+    container_name: owtp-notify-worker
+  novu-web:
+    container_name: owtp-notify-web
+  novu-mongo:
+    container_name: owtp-notify-db
+  mailhog:
+    container_name: owtp-mailhog
+  bullboard:
+    container_name: owtp-bullboard
+  otel-collector:
+    container_name: owtp-otel-collector
+  prometheus:
+    container_name: owtp-prometheus
+  grafana:
+    container_name: owtp-grafana
+  alertmanager:
+    container_name: owtp-alertmanager
