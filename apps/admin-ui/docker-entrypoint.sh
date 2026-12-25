@@ -5,6 +5,7 @@ cat > /app/dist/env.js <<EOF
 window.__CONFIG__ = {
   ZITADEL_ISSUER: "${ZITADEL_URL:-${ZITADEL_ISSUER}}",
   ZITADEL_OIDC_CLIENT_ID: "${ZITADEL_OIDC_CLIENT_ID}",
+  ZITADEL_ORG_ID: "${ZITADEL_ORG_ID}",
   API_URL: "${APP_URL}/api"
 };
 EOF

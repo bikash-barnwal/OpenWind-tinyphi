@@ -13,6 +13,7 @@ declare const window: Window & {
     ZITADEL_ISSUER?: string;
     ZITADEL_OIDC_CLIENT_ID?: string;
     ZITADEL_OIDC_CLIENT_SECRET?: string;
+    ZITADEL_ORG_ID?: string;
   };
 };
 
@@ -31,6 +32,11 @@ const clientSecret =
   viteEnv["VITE_ZITADEL_OIDC_CLIENT_SECRET"] ??
   "";
 
+// Optional. Limits the login page to one organization, so an email that also exists in another
+// organization on the same Zitadel instance still finds the right account.
+const orgId = cfg.ZITADEL_ORG_ID ?? "";
+const orgScope = orgId ? ` urn:zitadel:iam:org:id:${orgId}` : "";
+
 export const userManager = new UserManager({
   authority: issuer,
   client_id: clientId,
@@ -38,7 +44,8 @@ export const userManager = new UserManager({
   redirect_uri: window.location.origin + "/auth/callback",
   response_type: "code",
   scope:
-    "openid profile email urn:zitadel:iam:org:project:roles urn:zitadel:iam:user:resourceowner offline_access",
+    "openid profile email urn:zitadel:iam:org:project:roles urn:zitadel:iam:user:resourceowner offline_access" +
+    orgScope,
   post_logout_redirect_uri: window.location.origin + "/login",
   userStore: new WebStorageStateStore({ store: window.localStorage }),
   automaticSilentRenew: true,
