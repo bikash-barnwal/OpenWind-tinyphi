@@ -11,10 +11,12 @@ services:
   ow-backend:
     environment:
       <<: *doppler-secrets
+      NOTIFICATION_SERVICE_URL: http://notify-bridge:3000/deliver
 
   ow-worker:
     environment:
       <<: *doppler-secrets
+      NOTIFICATION_SERVICE_URL: http://notify-bridge:3000/deliver
 
   # Built website instead of the Vite dev server. Only Caddy reaches it.
   ow-frontend:
@@ -29,6 +31,31 @@ services:
       # This stack has no Superset, so the Reporting page would only show an error.
       REPORTING_ENABLED: "false"
       APP_URL: https://${PUBLIC_HOST:?missing in .env.tinyphi-instance.local}
+
+  # Passes OpenWind's notification emails to Novu Cloud, which sends them. No host port: only
+  # the stack's own network reaches it. Set up Novu once with notify-bridge/setup-novu.mjs.
+  notify-bridge:
+    container_name: owtp-notify-bridge
+    image: node:22-alpine
+    restart: unless-stopped
+    user: node
+    read_only: true
+    mem_limit: 128m
+    command: ["node", "/app/bridge.mjs"]
+    environment:
+      NOVU_API_KEY: ${NOVU_API_KEY:?missing in Doppler}
+      NOVU_API_URL: https://api.novu.co
+      NOVU_WORKFLOW_ID: openwind-notification
+      APP_URL: https://${PUBLIC_HOST:?missing in .env.tinyphi-instance.local}
+      # The demo users have made-up addresses here; never mail whoever owns these domains.
+      EMAIL_BLOCKED_DOMAINS: openwind.com,openwind.local
+    volumes:
+      - ./deploy/tinyphi/notify-bridge/bridge.mjs:/app/bridge.mjs:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   # The only service open to the internet.
   caddy:
