@@ -26,6 +26,8 @@ services:
       ZITADEL_URL: ${ZITADEL_URL:?missing in .env.tinyphi-instance.local}
       ZITADEL_OIDC_CLIENT_ID: ${ZITADEL_OIDC_CLIENT_ID:?missing in .env.tinyphi-instance.local}
       ZITADEL_ORG_ID: ${ZITADEL_ORG_ID:?missing in .env.tinyphi-instance.local}
+      # This stack has no Superset, so the Reporting page would only show an error.
+      REPORTING_ENABLED: "false"
       APP_URL: https://${PUBLIC_HOST:?missing in .env.tinyphi-instance.local}
 
   # The only service open to the internet.

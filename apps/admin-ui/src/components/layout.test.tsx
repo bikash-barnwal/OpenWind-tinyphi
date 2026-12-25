@@ -226,6 +226,35 @@ describe("Layout sidebar — workspace vs admin-only sections", () => {
   });
 });
 
+describe("Layout sidebar — Reporting switch", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["admin", "agent", "user"])(
+    "shows Reporting by default (%s)",
+    async (role) => {
+      mockUserWithRoles([role]);
+      renderLayout();
+      expect(await screen.findByText("Records")).not.toBeNull();
+      expect(screen.getByText("Reporting")).not.toBeNull();
+    },
+  );
+
+  it.each(["admin", "agent", "user"])(
+    "hides Reporting when switched off (%s)",
+    async (role) => {
+      vi.stubGlobal("__CONFIG__", { REPORTING_ENABLED: "false" });
+      mockUserWithRoles([role]);
+      renderLayout();
+      expect(await screen.findByText("Records")).not.toBeNull();
+      if (role === "admin") await screen.findByText("Admin");
+      expect(screen.queryByText("Reporting")).toBeNull();
+    },
+  );
+});
+
 describe("Layout header brand (R12)", () => {
   afterEach(() => {
     cleanup();

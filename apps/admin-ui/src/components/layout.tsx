@@ -4,6 +4,7 @@ import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { TOKENS } from "@platform/ui";
 import { userManager } from "../authProvider.js";
+import { reportingEnabled } from "../lib/features.js";
 import { initials } from "../lib/format.js";
 import { NotificationBell } from "./notification-bell.js";
 import { HeaderBrand } from "./header-brand.js";
@@ -821,33 +822,35 @@ export function Layout({
                   Templates link below uses: plain users are exactly who this
                   personal dashboard is for, so adding that guard would take
                   reporting away from them. */}
-              <Link
-                to="/reporting"
-                className={`menu-item ${!sidebarOpen && !mobileNavOpen ? "menu-item-icon-only" : ""} ${isActive("/reporting") ? "active" : ""}`}
-                title={!sidebarOpen ? t("nav.reporting") : undefined}
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  strokeWidth="2"
-                  stroke="currentColor"
+              {reportingEnabled() && (
+                <Link
+                  to="/reporting"
+                  className={`menu-item ${!sidebarOpen && !mobileNavOpen ? "menu-item-icon-only" : ""} ${isActive("/reporting") ? "active" : ""}`}
+                  title={!sidebarOpen ? t("nav.reporting") : undefined}
                 >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M10.5 6a7.5 7.5 0 107.5 7.5h-7.5V6z"
-                  />
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M13.5 10.5H21A7.5 7.5 0 0013.5 3v7.5z"
-                  />
-                </svg>
-                {(sidebarOpen || mobileNavOpen) && (
-                  <span>{t("nav.reporting")}</span>
-                )}
-              </Link>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    strokeWidth="2"
+                    stroke="currentColor"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M10.5 6a7.5 7.5 0 107.5 7.5h-7.5V6z"
+                    />
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M13.5 10.5H21A7.5 7.5 0 0013.5 3v7.5z"
+                    />
+                  </svg>
+                  {(sidebarOpen || mobileNavOpen) && (
+                    <span>{t("nav.reporting")}</span>
+                  )}
+                </Link>
+              )}
 
               {/* Templates — customers can browse / fork workflows. Hidden
                   for the plain "user" role (record assignees only). */}
@@ -967,7 +970,9 @@ export function Layout({
   // separate labeled section below (not just appended to the same flat
   // list) so admin-only items are easy to tell apart from the rest of the
   // workspace at a glance.
-  const workspaceNav = ADMIN_NAV;
+  const workspaceNav = reportingEnabled()
+    ? ADMIN_NAV
+    : ADMIN_NAV.filter((item) => item !== REPORTING_NAV);
   const adminOnlyNav = isAdmin ? SUPER_ADMIN_NAV_EXTRA : [];
 
   function renderNavItem(item: (typeof ADMIN_NAV)[number]): React.ReactElement {

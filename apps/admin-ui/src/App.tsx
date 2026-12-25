@@ -21,6 +21,7 @@ import { RequirePlatformAdminMfa } from "./components/require-platform-admin-mfa
 import { AccessGate } from "./components/access-gate.js";
 import { AccessDenied } from "./pages/access-denied.js";
 import { ACCESS_DENIED_PATH } from "./lib/session-expiry.js";
+import { reportingEnabled } from "./lib/features.js";
 import { saveReturnPath } from "./lib/return-path.js";
 import { WhatsAppConsentGate } from "./components/whatsapp-consent-gate.js";
 import {
@@ -246,7 +247,16 @@ export function App(): React.ReactElement {
                   this route existing grants nothing. */}
               <Route path="/dashboard/team/:userId" element={<Dashboard />} />
               <Route path="/analytics" element={<Analytics />} />
-              <Route path="/reporting" element={<ReportingPage />} />
+              <Route
+                path="/reporting"
+                element={
+                  reportingEnabled() ? (
+                    <ReportingPage />
+                  ) : (
+                    <Navigate to="/dashboard" replace />
+                  )
+                }
+              />
               <Route path="/records" element={<AdminRecords />} />
               <Route
                 path="/workflows/:workflowSlug/records"
