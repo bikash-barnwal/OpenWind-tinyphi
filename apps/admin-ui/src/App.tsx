@@ -253,14 +253,6 @@ export function App(): React.ReactElement {
                 element={<WorkflowRecords />}
               />
 
-              {/* Automation rules */}
-              <Route path="/automations" element={<Automations />} />
-              <Route path="/automations/new" element={<AutomationWizard />} />
-              <Route
-                path="/automations/:id/edit"
-                element={<AutomationWizard />}
-              />
-
               {/* Customer routes */}
               <Route
                 path="/records/:typeSlug/new"
@@ -301,6 +293,14 @@ export function App(): React.ReactElement {
 
               {/* Admin-only routes */}
               <Route element={<RequireAdmin />}>
+                {/* Automation rules: every /automation-rules endpoint is
+                  admin-only, so non-admins must not reach these pages. */}
+                <Route path="/automations" element={<Automations />} />
+                <Route path="/automations/new" element={<AutomationWizard />} />
+                <Route
+                  path="/automations/:id/edit"
+                  element={<AutomationWizard />}
+                />
                 <Route path="/workflows/new" element={<CreateWorkflow />} />
                 <Route
                   path="/entity-types/:id"

@@ -1933,10 +1933,14 @@ export function CustomerRecordDetail(): React.ReactElement {
     actorDisplayName: string | null | undefined,
     actorId: string | null,
   ): string => {
-    const fromList = actorId ? getActorName(actorId) : null;
+    // Automations write no actor, or "system". Erased users keep a non-null
+    // redaction marker, so this never hides a real person.
+    const isSystem = !actorId || actorId === "system";
+    const fromList = isSystem ? null : getActorName(actorId);
     // If backend gave us a real name (not just a truncated ID), prefer it.
     if (actorDisplayName && !actorDisplayName.endsWith("…"))
       return actorDisplayName;
+    if (isSystem) return t("recordDetail.actorSystem");
     // If local users list has a real name, prefer that over the truncated ID.
     if (fromList && !fromList.endsWith("…")) return fromList;
     return actorDisplayName ?? fromList ?? t("recordDetail.actorUnknown");

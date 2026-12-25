@@ -601,6 +601,49 @@ describe("CustomerRecordDetail — History tab access-event rendering (ui-featur
     // attach/delete.
     expect(await screen.findByText(/downloaded/)).toBeDefined();
   });
+
+  // Automations write a null actor (transition action) or "system" (on-call
+  // actions). Erased users keep a non-null redaction marker, so neither value
+  // can hide a real person.
+  it.each([
+    ["null actor", null, null],
+    ['"system" actor', "system", "system…"],
+  ])(
+    "names an automatic change System, not Unknown (%s)",
+    async (_label, actorId, actorDisplayName) => {
+      mockUserId = ADMIN_USER;
+      mockProfileRoles = ["admin"];
+      mockFetchWithAuth.mockImplementation((url: string) => {
+        if (url === `/api/entities/${RECORD_ID}`) {
+          return Promise.resolve({ data: BASE_RECORD });
+        }
+        if (url.includes("eventType=history")) {
+          return Promise.resolve({
+            data: [
+              {
+                id: "ev-auto",
+                fromState: "open",
+                toState: "in_progress",
+                actorId,
+                actorDisplayName,
+                triggeredAt: new Date().toISOString(),
+                metadata: {},
+              },
+            ],
+          });
+        }
+        return Promise.resolve({ data: [] });
+      });
+
+      renderRecordDetail();
+      await screen.findByText("Comments");
+      screen.getByText("History").click();
+
+      expect(await screen.findByText("System")).toBeDefined();
+      expect(screen.queryByText("Unknown")).toBeNull();
+      expect(screen.queryByText("system…")).toBeNull();
+    },
+  );
 });
 
 describe("CustomerRecordDetail — regression vectors: error resilience & non-owner access requests", () => {
