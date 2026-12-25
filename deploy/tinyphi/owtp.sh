@@ -7,7 +7,7 @@
 #   sudo ./deploy/tinyphi/owtp.sh down        (keeps data; never add -v unless you mean to wipe it)
 # Needs three git-ignored files in the repo root:
 #   .env.doppler.local            DOPPLER_TOKEN_TINYPHI_STG (read-only service token)
-#   .env.tinyphi-instance.local   ZITADEL_URL, ZITADEL_EXTERNAL_DOMAIN
+#   .env.tinyphi-instance.local   ZITADEL_URL, ZITADEL_EXTERNAL_DOMAIN, ZITADEL_OIDC_CLIENT_ID, PUBLIC_HOST
 #   .env.tinyphi.local            app settings
 set -euo pipefail
 

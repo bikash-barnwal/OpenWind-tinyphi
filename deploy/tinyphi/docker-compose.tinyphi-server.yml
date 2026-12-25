@@ -16,6 +16,36 @@ services:
     environment:
       <<: *doppler-secrets
 
+  # Built website instead of the Vite dev server. Only Caddy reaches it.
+  ow-frontend:
+    build:
+      dockerfile: apps/admin-ui/Dockerfile
+    ports: !reset []
+    volumes: !reset []
+    environment: !override
+      ZITADEL_URL: ${ZITADEL_URL:?missing in .env.tinyphi-instance.local}
+      ZITADEL_OIDC_CLIENT_ID: ${ZITADEL_OIDC_CLIENT_ID:?missing in .env.tinyphi-instance.local}
+      APP_URL: https://${PUBLIC_HOST:?missing in .env.tinyphi-instance.local}
+
+  # The only service open to the internet.
+  caddy:
+    container_name: owtp-caddy
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?missing in .env.tinyphi-instance.local}
+    # 0.0.0.0 on purpose: Docker on the server binds to 127.0.0.1 unless a service says otherwise.
+    ports:
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+      - "0.0.0.0:13001:13001"
+    volumes:
+      - ./deploy/tinyphi/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - ow-backend
+      - ow-frontend
+
   # Database migrations and base seed only. The full bootstrap would also edit the Zitadel
   # project and reset the demo passwords, and that Zitadel is shared with the local stack.
   bootstrap:
@@ -25,3 +55,7 @@ services:
       - sh
       - -c
       - cd packages/db && pnpm exec tsx src/run-migrations.ts && pnpm exec tsx src/seed.ts
+
+volumes:
+  # Certificates and the Let's Encrypt account.
+  caddy_data:

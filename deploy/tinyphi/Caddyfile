@@ -1,0 +1,45 @@
+# Public entry point for the test server. PUBLIC_HOST is the server IP (or a domain later).
+# TLS certificate: Let's Encrypt, renewed by Caddy. IP certificates need the short-lived profile.
+{
+	default_sni {$PUBLIC_HOST}
+}
+
+https://{$PUBLIC_HOST} {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# Same order as apps/admin-ui/vite.config.ts: /api/v1 keeps its path, /api loses its prefix.
+	handle /api/v1/* {
+		reverse_proxy ow-backend:3000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle_path /api/* {
+		reverse_proxy ow-backend:3000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle /ws/* {
+		reverse_proxy ow-backend:3000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		reverse_proxy ow-frontend:3000
+	}
+}
+
+# Login needs HTTPS, so the plain http address only forwards to the secure one.
+http://{$PUBLIC_HOST}:13001 {
+	redir https://{$PUBLIC_HOST}{uri} 302
+}
