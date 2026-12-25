@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import type { EntityError, ValidationError } from "@platform/entity-engine";
 import type { WorkflowError } from "@platform/workflow-engine";
 import { logger } from "@platform/logger";
+import { isMalformedIdError } from "./malformed-id.js";
 
 function isValidationError(err: unknown): err is ValidationError {
   return err instanceof Error && err.name === "ValidationError";
@@ -159,6 +160,13 @@ export function handleEntityError(c: Context, err: unknown): Response {
   // below, same as before this case was added.
   if (isWorkflowError(err) && err.code === "WORKFLOW_NOT_FOUND") {
     return c.json({ error: err.code, message: "Not found" }, 404) as Response;
+  }
+
+  if (isMalformedIdError(c, err)) {
+    return c.json(
+      { error: "NOT_FOUND", message: "Record not found" },
+      404,
+    ) as Response;
   }
 
   logger.error({ err }, "Unhandled error in entity route");

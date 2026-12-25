@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import type { WorkflowError } from "@platform/workflow-engine";
 import { logger } from "@platform/logger";
+import { isMalformedIdError } from "./malformed-id.js";
 
 function isWorkflowError(err: unknown): err is WorkflowError {
   return err instanceof Error && err.name === "WorkflowError";
@@ -242,6 +243,13 @@ export function handleWorkflowError(c: Context, err: unknown): Response {
       default:
         break;
     }
+  }
+
+  if (isMalformedIdError(c, err)) {
+    return c.json(
+      { error: "NOT_FOUND", message: "Record not found" },
+      404,
+    ) as Response;
   }
 
   logger.error({ err }, "Unhandled error in workflow route");
