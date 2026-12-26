@@ -202,17 +202,17 @@ describe("WhatsAppCredentialsForm after a new key is saved (#1407)", () => {
   }
 
   it.each([
-    [1, "1 person turned WhatsApp alerts on earlier."],
-    [3, "3 people turned WhatsApp alerts on earlier."],
+    [1, "1 person turned WhatsApp alerts on earlier.", "they turn"],
+    [3, "3 people turned WhatsApp alerts on earlier.", "each of them turns"],
   ])(
     "warns that %i consent(s) may need renewing",
-    async (consents, opening) => {
+    async (consents, opening, who) => {
       state.consentsBeforeKey = consents;
       render(<WhatsAppCredentialsForm credentials={SAVED} onSaved={vi.fn()} />);
       expect(screen.queryByRole("alert")).toBeNull();
       await saveNewKey();
       expect(screen.getByRole("alert").textContent).toBe(
-        `${opening} If this key belongs to a different NMS project than before, they may not get alerts. To fix that, WhatsApp must first be on for the organisation; then each of them turns their alerts off and on again in Settings → Notifications.`,
+        `${opening} If this key belongs to a different NMS project than before, they may not get alerts. To fix that, WhatsApp must first be on for the organisation; then ${who} their alerts off and on again in Settings → Notifications.`,
       );
     },
   );
